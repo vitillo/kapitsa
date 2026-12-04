@@ -5,6 +5,7 @@
 #include <thread>
 #include "loader/safetensors.h"
 #include "metal/gpu.h"
+#include "model/dflash_target.h"
 #include "model/ffn_share.h"
 #include "model/model.h"
 #include "model/moe_exl3.h"
@@ -26,42 +27,6 @@ class ProjSplit;
 struct FfnConfig;
 struct FfnLayer;
 }
-
-// A linear layer's weights. Formats (src/kernels/wfmt.metal): MLX affine `bits`-bit codes (2-8; uint32 words, a
-// little-endian bit stream along each row) with bf16 scale and bias per group of `gs` inputs, or bits = 16: bf16
-// weights [N, K] with no scales / biases (s and b then point at w, so buffer bindings stay valid; no kernel
-// reads them). Routed experts may also be ggml's Q2_0 (q20; src/model/moe_q20.h): 2-bit codes in MLX's order with an
-// fp16 d per 64 inputs in s and no biases (b points at s), weight = (code - 1) d. Or EXL3 trellises (exl3;
-// src/model/moe_exl3.h): w the stacked trellis uint16 [E, K/16, N/16, xn], s suh f16 [E, K], b svh f16 [E, N].
-struct QLinear {
-  const Tensor* w = nullptr;
-  const Tensor* s = nullptr;
-  const Tensor* b = nullptr;
-  uint32_t N = 0, K = 0;
-  int bits = 4, gs = 64;
-  bool q20 = false;   // Q2_0 (bits 2, gs 64): routed experts of Qwen3.8-Flash-Next only
-  bool exl3 = false;  // EXL3 trellis (routed experts of Qwen3.8-Flash-Next, the EXL3 packs): xn halfwords a 16 x 16 tile
-  uint32_t xn = 0;
-  bool mtp = false;   // part of the MTP head (8-bit prefill GEMM on qmr8 since it was introduced)
-  bool gate = false;  // the trunk's MoE router / shared-expert gate: their 8-bit prefill GEMMs keep the old kernels
-  // Routed experts of a GGUF import kept in llama.cpp's blocks (src/kernels/wfmt_iq.metal): their GGUF type
-  // (gguf::iq_gpu_type's; bits 1-3, gs 256, s and b point at w), 0 otherwise. w is the stacked [E, N, K] matrix in the
-  // kernels' layout, its sections at these byte offsets (Q at 0).
-  uint32_t iq = 0;
-  uint32_t iq_x1 = 0, iq_x2 = 0, iq_x3 = 0, iq_d = 0;
-  explicit operator bool() const { return w != nullptr; }
-  bool dense() const { return bits == 16 && !iq; }
-  bool q4() const { return bits == 4 && gs == 64 && !iq; }  // the specialized 4-bit kernels
-  bool q8() const { return bits == 8 && gs == 64 && !iq; }  // the specialized 8-bit kernels
-  // kernel-name suffix of the format: "f16" (bf16), "f<bits>g<gs>", "q20", or iq1s / iq2xxs / iq2s / iq3xxs / iq3s
-  std::string fmt() const;
-  std::string name() const;  // "4-bit group 64", "bf16", "IQ2_XXS", "Q2_0", ...
-  bool same_format(const QLinear& o) const {
-    return iq == o.iq && q20 == o.q20 && exl3 == o.exl3 && bits == o.bits && (bits == 16 || exl3 || gs == o.gs);
-  }
-  size_t row_bytes() const;  // weight bytes per row (IQ: the blocks', d included)
-  size_t group_row_bytes() const { return bits == 16 || iq ? 0 : size_t(K / gs) * 2; }  // scales (or biases) per row
-};
 
 // Formats with a full set of kernels: 4-bit and 8-bit group 64 (specialized), and the generic ones of wfmt.metal.
 bool format_supported(int bits, int gs);
@@ -132,17 +97,32 @@ struct Layer {
   QLinear mg, mu, md;
 };
 
-
-// Target hidden capture for a block drafter (DFlash2):
-// after target layer l (mixer + FFN residual add), every row whose position p lies in
-// [pos_base, pos_base + rows) is copied (fp32 -> bf16) to dst row p - pos_base, columns
-// [slot[l] * H, (slot[l] + 1) * H). Unset (the default) adds no work anywhere.
-struct CaptureHook {
-  Buffer dst;              // bf16 [rows, ld]
-  uint32_t ld = 0;         // elements per dst row (slots * H)
-  int pos_base = 0, rows = 0;
-  std::vector<int> slot;   // per target layer: capture slot, or -1
-};
+inline DFlashTargetConfig dflash_target_config(const Qwen35Config& c, uint32_t wide_rows = 0,
+                                               bool packed_coeff_ok = false) {
+  DFlashTargetConfig t;
+  t.hidden = c.hidden;
+  t.layers = c.layers;
+  t.vocab = c.vocab;
+  t.moe = c.moe;
+  t.dense_I = c.dense_I;
+  t.hc = c.hc;
+  t.group_size = c.group_size;
+  t.experts = c.experts;
+  t.top_k = c.top_k;
+  t.moe_I = c.moe_I;
+  t.shared_I = c.shared_I;
+  t.eos = c.eos;
+  int lin = 0;
+  for (const bool l : c.is_linear) lin += l ? 1 : 0;
+  t.linear_layers = lin;
+  t.lin_hk = c.lin_hk;
+  t.lin_hv = c.lin_hv;
+  t.lin_dk = c.lin_dk;
+  t.lin_dv = c.lin_dv;
+  t.packed_coeff_ok = packed_coeff_ok;
+  t.wide_rows = wide_rows;
+  return t;
+}
 
 
 // Timings of one split layer (ANE split benchmark / calibration), ms per layer.
@@ -190,11 +170,14 @@ V8Knobs& v8_knobs();
 // split, tkp, dfl); unknown keys are fatal
 V8Knobs v8_knobs_parse(const char* spec, V8Knobs base);
 
-class Qwen35 : public Model {
+class Qwen35 : public Model, public DFlashTarget {
  public:
   explicit Qwen35(const std::string& model_dir, int prefill_chunk = 2048);
   ~Qwen35() override;
   const Qwen35Config& config() const { return cfg_; }
+  DFlashTargetConfig dflash_config() const override {
+    return dflash_target_config(cfg_, kf_dense_rows(cfg_), v8_packed_coeff_on(cfg_));
+  }
   // whether NI_PF_WAVE is on for a model of this shape on this GPU (the engine picks its chunk by it)
   static bool gpu_wave_default(int hidden, int layers, bool moe);
   int vocab() const override { return cfg_.vocab; }
@@ -348,8 +331,8 @@ class Qwen35 : public Model {
   // state: the rows go to the tape; samples() gets one sampled token per row and hidden_rows()
   // their pre-norm hidden states. commit_rows() then picks how many of them were accepted.
   // v8: take the 8-row path for any R >= 1 (a block drafter verifying fewer than 4 proposals).
-  virtual void encode_verify(Encoder& e, Seq& s, int pos, int R, const SamplingParams& sp, uint32_t step,
-                             bool v8 = false);
+  void encode_verify(Encoder& e, Seq& s, int pos, int R, const SamplingParams& sp, uint32_t step,
+                     bool v8 = false) override;
   // Batched decode: one 8-row verify pass over the rows of several sequences. Group g verifies tokens[pos .. pos + R)
   // of its sequence (folding its pending rows first, as encode_verify does); the projections, the MLP / MoE and the
   // LM head run once over all the rows (sum of R <= 8), the per-sequence parts (GDN conv, recurrence and tape;
@@ -371,7 +354,7 @@ class Qwen35 : public Model {
     bool tok_out = false;
   };
   void encode_verify_multi(Encoder& e, const std::vector<VerifyGroup>& groups, int split_after = 0);
-  void commit_rows(Seq& s, int n) { s.n_pend = n; }
+  void commit_rows(Seq& s, int n) override { s.n_pend = n; }
   // A chain pass: plain rows [pos, pos + R) verified as the verify's rows (row t at position pos + t, its state its
   // predecessors' fold), for a cached turn's pending suffix. R <= 8 is the 8-row verify with no tree; R = 16, 24 or 32 a
   // wide verify over a chain tree descriptor (a target of verify_wide_ok with the capacity for it: pass_rows). Every row is a real
@@ -386,7 +369,7 @@ class Qwen35 : public Model {
   // pass a cached suffix may run (pass_rows_, sized at load from vpf_pass_rows)
   int verify_rows_max() const { return tree_rows_ > pass_rows_ ? tree_rows_ : pass_rows_; }
   // Folds pending rows into the recurrent state (before plain decode/prefill or a checkpoint).
-  virtual void encode_flush(Encoder& e, Seq& s);
+  void encode_flush(Encoder& e, Seq& s) override;
   // MTP history for prompt rows [pos0, pos0 + R) using the trunk hidden states of the last
   // prefill chunk (row offset h_row0 in hidden_rows()); tokens[i + 1] must be known.
   virtual void encode_mtp_prefill(Encoder& e, Seq& s, int pos0, int R, int h_row0);
@@ -419,21 +402,21 @@ class Qwen35 : public Model {
   // in-pass checkpoints, short prefills) and encode_verify. The hook is read at encode time and must
   // outlive the encodes that use it. A prefill chunk re-encoded after a failed NI_ANE split captures
   // its rows again, so the hook must stay armed until the chunk has completed or been rerun.
-  void set_capture(const CaptureHook* h) { cap_ = h; }
-  const QLinear& embed_table() const { return embed_; }
-  const std::string& model_dir() const { return dir_; }
-  const QLinear& lm_head() const { return lm_head_; }
+  void set_capture(const CaptureHook* h) override { cap_ = h; }
+  const QLinear& embed_table() const override { return embed_; }
+  const std::string& model_dir() const override { return dir_; }
+  const QLinear& lm_head() const override { return lm_head_; }
   // The trunk layers this process holds, [layer_lo, layer_hi): all of them, except where a model is split across Macs
   // by layers (Qwen4Exp, src/cluster/pipe.h); a sequence's state and checkpoints cover these layers only
   int layer_lo() const { return lo_; }
   int layer_hi() const { return hi_; }
   // Drafter's dynamic verify depth (DFlash2, MoE only): while set, the 8-row verify routes experts only
   // for rows < min(R, rows[0]) (uint read by the GPU); later rows' outputs are garbage and must not be used.
-  void set_verify_row_limit(const Buffer* rows) { v8_rlim_ = rows; }
+  void set_verify_row_limit(const Buffer* rows) override { v8_rlim_ = rows; }
   // Row-independent MoE numerics in the 8-row verify (every routed expert as an MMA tile, no scalar
   // passes for 1-2-row experts): a row's logits then depend only on the rows before it, not on how the
   // other rows route. A speculative sampler that needs p(. | prefix) exactly sets it (~3% slower verify).
-  void set_verify_moe_exact(bool on) { v8_moe_exact_ = on; }
+  void set_verify_moe_exact(bool on) override { v8_moe_exact_ = on; }
   // KFlash tree verifies: while set, the 8-row verify's (or a wide one's: verify_wide_ok) rows are a tree (tree = the
   // KFlash tree descriptor, src/kernels/kflash.h: parents, depths, ancestor-or-self masks): row t's token takes position
   // pos + depth(t) (RoPE,
@@ -441,11 +424,11 @@ class Qwen35 : public Model {
   // state are its ancestors' fold. The rows' K/V stay in cache rows pos + t and their tape in rows t until the
   // acceptance (kf_accept) writes the accepted path to s.pend_path, moves its K/V (encode_kv_tree_compact) and sets
   // s.pend_tree: the next pass (or encode_flush) folds tape rows pend_path[0 .. n_pend).
-  void set_verify_tree(const Buffer* tree) { v8_tree_ = tree; }
+  void set_verify_tree(const Buffer* tree) override { v8_tree_ = tree; }
   // the 8-row verify can run a tree (its attention on attn8m, the split GDN step)
   // the lazy GDN fold's backlog folded into the recurrent states (encode_verify8 defers storing them)
   void flush_backlog(Encoder& e, Seq& s);
-  bool verify_tree_ok() const;
+  bool verify_tree_ok() const override;
   // Tree verifies wider than 8 rows (16 or 32: 2 or 4 tiles of 8 rows; KFlash's size rule picks the rows per cycle):
   // encode_verify with a tree set and R = 16 or 32 encodes that capacity, and the GPU runs the tiles of the tree's live
   // rows (8 ceil(n / 8), n = the descriptor's kKfN, chosen by the drafting pass after the host encoded the verify):
@@ -453,7 +436,10 @@ class Qwen35 : public Model {
   // (v8_tree_plan), the GEMMs run a column block's tiles side by side (one weight read from DRAM), the rows' attention,
   // GDN conv windows and recurrent state are their ancestors' as in the 8-row tree. Dense targets whose verify runs the
   // tree (verify_tree_ok), the split MLP and the X8 preps of x8_prep2 (widths multiple of 256); MoE targets keep 8.
-  bool verify_wide_ok() const;
+  bool verify_wide_ok() const override;
+  uint32_t dflash_dense_rows() const override { return kf_dense_rows(cfg_); }
+  bool dflash_lanes_default() const override { return true; }
+  bool dflash_v8_gemm_ok() const override { return true; }
   // The KFlash tree row counts a dense target's verifies may pick, bit n-1 set for n = 8, 16, 32: 8 alone, or 8 with 16
   // and 32 where the target runs wide verifies (verify_wide_ok) and the drafting pass's knobs (NI_KFLASH,
   // NI_KFLASH_TREE, NI_KFLASH_ROWS) let them. DFlash2 picks its rows from it and plan() reserves the tape they need, so
@@ -469,7 +455,7 @@ class Qwen35 : public Model {
   // candidates, samples) are sized for it here, and a sequence's verify tape is allocated at it in new_seq (the tape of
   // one created before this call grows on its first wide verify). Call while nothing is in flight (the drafter's
   // construction).
-  void set_tree_rows(int rows, bool drafting = false);
+  void set_tree_rows(int rows, bool drafting = false) override;
   int tree_rows() const { return tree_rows_; }
   // The widest tree verify the drafter itself asked for (set_tree_rows with drafting): its drafting block, where the
   // target's own chain passes may run wider (pass_rows). NI_VPF's default is for a target whose drafter drafts
@@ -483,26 +469,16 @@ class Qwen35 : public Model {
   int pass_rows() const { return pass_rows_; }
   // After a tree verify at pos: the K/V rows of the accepted path (the descriptor's, kf_accept) move to positions
   // pos + i (every attention layer)
-  void encode_kv_tree_compact(Encoder& e, Seq& s, int pos, const Buffer& tree);
+  void encode_kv_tree_compact(Encoder& e, Seq& s, int pos, const Buffer& tree) override;
   // dev (tools/bench_verify8): the last verify's MoE expert passes again with layer li's weights (timing only)
   void moe8_replay(Encoder& e, int li, int mask);
   // The 8-row verify GEMMs, for other 8-row passes (the DFlash2 drafter). Inputs are X8 tables
   // (verify8.metal layout: half operands in fragment order + per-64 group sums), R <= 8 live rows.
   static bool v8_packed_coeff_on(const Qwen35Config& c);
   static uint32_t v8_packed_ks(uint32_t K);
-  static uint32_t v8_packed_rg(uint32_t N);  // block rows interleaved together (divides N / 16)  // the k-slices v8_plan gives a packed GEMM of this K (its record order)
-  struct PackedCoeffBuffers {
-    Buffer payload, headers;
-    uint32_t ks, rg;  // ks > 1: records interleaved for ks k-slices of rg block rows for this many k-slices (interleave_packed_slices)
-    explicit operator bool() const { return bool(payload) && bool(headers); }
-  };
-  struct Seg8 {
-    const QLinear* L;
-    Buffer y;
-    uint32_t y_ld = 0;  // 0: N
-    bool add = false;   // y += X W^T
-    PackedCoeffBuffers packed;  // optional immutable image, owned by the caller
-  };
+  static uint32_t v8_packed_rg(uint32_t N);  // block rows interleaved together (divides N / 16)
+  using PackedCoeffBuffers = ni::PackedCoeffBuffers;
+  using Seg8 = ni::V8Seg;
   // y_i[R, N_i] = X W_i^T for up to 4 matrices sharing K and bits (x2: two-term hi+lo inputs). tt: the same
   // inputs as a T table (enc_x8 with tw), for qmm8t on the GPU's matrix units (V8Knobs::tw; 4-bit group 64)
   void enc_qmm8(Encoder& e, const std::vector<Seg8>& segs, int R, const Buffer& table, const Buffer& sums,
@@ -513,13 +489,22 @@ class Qwen35 : public Model {
   bool enc_gu8(Encoder& e, const QLinear& gate, const QLinear& up, const Buffer& table, const Buffer& sums,
                const Buffer& h, const Buffer& hs, const Buffer* tt = nullptr, const Buffer* ht = nullptr, int R = 8,
                const PackedCoeffBuffers& gate_packed = {}, const PackedCoeffBuffers& up_packed = {});
+  void encode_dflash_qmm8(Encoder& e, const std::vector<V8Seg>& segs, int R, const Buffer& table,
+                          const Buffer& sums) override {
+    enc_qmm8(e, segs, R, table, sums);
+  }
+  bool encode_dflash_gu8(Encoder& e, const QLinear& gate, const QLinear& up, const Buffer& table, const Buffer& sums,
+                         const Buffer& h, const Buffer& hs, int R, const PackedCoeffBuffers& gate_packed,
+                         const PackedCoeffBuffers& up_packed) override {
+    return enc_gu8(e, gate, up, table, sums, h, hs, nullptr, nullptr, R, gate_packed, up_packed);
+  }
   // The last verify's sampler inputs and outputs, as GPU buffers (for an on-GPU acceptance step):
   // stage-1 top-k candidates per row (values / ids, verify_candidates() per row) and the sampled ids.
-  Buffer verify_cand_vals() const { return cand_v_; }
-  Buffer verify_cand_ids() const { return cand_i_; }
-  Buffer verify_samples() const { return samp_; }
+  Buffer verify_cand_vals() const override { return cand_v_; }
+  Buffer verify_cand_ids() const override { return cand_i_; }
+  Buffer verify_samples() const override { return samp_; }
   // candidates per verify row for these sampling parameters (stage-1 chunks x top-k)
-  uint32_t verify_candidates(const SamplingParams& sp) const;
+  uint32_t verify_candidates(const SamplingParams& sp) const override;
 
   // Logits of rows [0, T) of the last prefill chunk (teacher-forced scoring, tools/ni_eval): final norm + LM head
   // on the prefill GEMM -> out [T, vocab] fp32.
@@ -529,7 +514,7 @@ class Qwen35 : public Model {
   // The weight formats this model runs (log line), e.g. "bf16" or "4-bit group 64 (8-bit: router, shared gate)"
   virtual std::string formats_summary() const;
   // The block drafter (DFlash2) binds to this layout (Qwen3.5-family trunks; not Qwen3.8-Flash-Next's)
-  virtual bool block_drafter_ok() const { return true; }
+  bool block_drafter_ok() const override { return true; }
 
  protected:
   // encode_prefill's pass on a grouped encoder when grouped_prefill() asks for it; the encoder's mode comes back after

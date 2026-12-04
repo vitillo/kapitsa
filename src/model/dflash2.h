@@ -105,54 +105,56 @@ class DFlash2 {
   // bits: 4 or 8 (0: NI_KFLASH_BITS, default 4). rows16: draft a 16-row block where this target, the drafter's
   // projections and the knobs allow it and NI_KFLASH_BLOCK says nothing (Engine passes slots == 1: a 16-row block has
   // no batched cycle to lose, Engine::batch_rows).
-  DFlash2(Qwen35& target, const std::string& dir, int bits = 0, bool rows16 = false);
+  DFlash2(DFlashTarget& target, const std::string& dir, int bits = 0, bool rows16 = false);
   const DFlash2Config& config() const { return cfg_; }
   int bits() const { return bits_; }
   size_t resident_bytes() const { return resident_; }
 
-  // A DFlash2 drafter directory for this target, or "" (no match): <model_dir>/dflash2 or /drafter,
-  // then `*-DFlash2` directories next to the model, in <parent>/drafters and in
-  // ~/.cache/nace-infer-models/drafters whose name (minus -DFlash2, case-insensitive) is a prefix of
-  // the model directory's name up to a '-', and whose config.json is a DFlash2DraftModel with the
-  // target's hidden size, vocabulary and layer count that passes the load-time checks (SPEC §1).
-  // The longest name match wins.
-  static std::string find(const std::string& model_dir, const Qwen35Config& target);
-  // Memory a drafter takes, from its config.json and safetensors headers only (the engine's fit check): what the
-  // constructor allocates (projections quantized to NI_KFLASH_BITS, default 4; norms, codebooks and conv kernels
-  // as stored; buffers; the reduced draft head, rows of the target's LM head of head_row_bytes each), the target's
-  // 8-row verify scratch and the prompt-capture buffers of the first prefill (*at_prefill, included); *per_slot:
-  // one context ring (a slot holds three: the live state and its two checkpoints' snapshots).
-  // The drafting block the engine will load for `target` with `slots` slots: NI_KFLASH_BLOCK if it names 8 or 16, else
-  // 16 on a one-slot engine (or any slot count with multi16) whose target has a wide tree verify, else 8 (the load-time
-  // checks repeat this in full).
-  // block_env: NI_KFLASH_BLOCK's value to decide from (nullptr: the environment; "" or "auto": the default), so the
-  // decision can be asked several times in one process (a --allow-switch server decides each model at its load).
-  // tw_ok: whether this Mac has the matrix-unit drafting pass (dfl_tw_supported(): M5-class GPU, macOS 26): the
-  // caller asks the GPU, so that the decision stays a pure function a CPU test can drive both ways.
-  // multi16: a server of more than one slot drafts 16 rows too (the device profile's kflash_block16 row, which the
-  // caller reads: default_on(Knob::kKflashBlock16)); false keeps such a server at 8.
-  static int plan_block_rows(const Qwen35Config& target, int slots, const char* block_env, bool tw_ok,
+  // A DFlash2 / DFlash / Muse Glimmer assistant drafter directory for this target, or "" (no match):
+  // <model_dir>/{dflash2,dflash,assistant,drafter}, then `*-DFlash2`, `*-DFlash`, `*-assistant` directories next to
+  // the model, in <parent>/drafters and in ~/.cache/nace-infer-models/drafters whose prefix matches the model
+  // directory's name up to a '-', and whose config.json passes the load-time checks. The longest name match wins.
+  static std::string find(const std::string& model_dir, const DFlashTargetConfig& target);
+  static std::string find(const std::string& model_dir, const Qwen35Config& target) {
+    return find(model_dir, dflash_target_config(target));
+  }
+  static int plan_block_rows(const DFlashTargetConfig& target, int slots, const char* block_env, bool tw_ok,
                              bool multi16 = false);
+  static int plan_block_rows(const Qwen35Config& target, int slots, const char* block_env, bool tw_ok,
+                             bool multi16 = false) {
+    return plan_block_rows(dflash_target_config(target), slots, block_env, tw_ok, multi16);
+  }
   // The device profile's answer for multi16 on this Mac (kflash_block16: the matrix class).
   static bool multi_slot16_default();
   // Whether this Mac and these knobs run the drafting pass on the matrix units (dfl_tw_supported() and V8Knobs):
   // plan_block_rows takes the answer as an argument so that the decision itself is left with the environment alone.
   static bool tensor_path_ok();
-  // block_rows: the drafting block the engine will load (plan_block_rows), whose rows the target's verify buffers and
-  // every slot's verify tape are sized from.
-  // lanes: the model's default turns the online selector update on (lanes_default), whose fp32 masters of the two
-  // codebooks (2 x V x kRank x 4 B, about 0.5 GB) the plan then counts; NI_KFLASH_SELUPD overrides it either way.
-  static size_t plan_bytes(const std::string& dir, const Qwen35Config& target, size_t head_row_bytes,
+  static size_t plan_bytes(const std::string& dir, const DFlashTargetConfig& target, size_t head_row_bytes,
                            size_t* per_slot, size_t* at_prefill = nullptr, int block_rows = kB, bool lanes = false);
-  // The default of the history lane and the selector update (#944): the Qwen3.6 35B-A3B on an M5-class Mac, not Clover (nothing has been run on Clover with it).
-  static bool lanes_default(const std::string& model_dir, const Qwen35Config& target);
-  // The target's tensors the drafter borrows have a supported format (4-bit embedding, 4/8-bit g64 LM head).
-  static bool supports(const Qwen35& target);
+  static size_t plan_bytes(const std::string& dir, const Qwen35Config& target, size_t head_row_bytes,
+                           size_t* per_slot, size_t* at_prefill = nullptr, int block_rows = kB, bool lanes = false) {
+    return plan_bytes(dir,
+                      dflash_target_config(target, Qwen35::kf_dense_rows(target), Qwen35::v8_packed_coeff_on(target)),
+                      head_row_bytes, per_slot, at_prefill, block_rows, lanes);
+  }
+  // The default of the history lane and the selector update (#944): the Qwen3.6 35B-A3B on an M5-class Mac, not Clover.
+  static bool lanes_default(const std::string& model_dir, const DFlashTargetConfig& target);
+  static bool lanes_default(const std::string& model_dir, const Qwen35Config& target) {
+    return lanes_default(model_dir, dflash_target_config(target));
+  }
+  // The target's tensors the drafter borrows have a supported format (4-bit/8-bit/bf16 embedding, supported LM head).
+  static bool supports(const DFlashTarget& target);
   // The reduction a draft for this target reads its layer outputs with: "stream_mean" for a hyper-connected target
   // (Qwen3.8-Flash-Next's 4 streams), else "none" (dflash_config.target_hidden_reduction; a config without it takes it)
-  static std::string target_reduction(const Qwen35Config& target);
+  static std::string target_reduction(const DFlashTargetConfig& target);
+  static std::string target_reduction(const Qwen35Config& target) {
+    return target_reduction(dflash_target_config(target));
+  }
   // A drafter config.json's text against a target: the failed checks (the load-time ones; empty: it loads)
-  static std::vector<std::string> config_check(const std::string& config_json, const Qwen35Config& target);
+  static std::vector<std::string> config_check(const std::string& config_json, const DFlashTargetConfig& target);
+  static std::vector<std::string> config_check(const std::string& config_json, const Qwen35Config& target) {
+    return config_check(config_json, dflash_target_config(target));
+  }
   // Creates the drafter's and the 8-row verify's pipelines up front (in parallel, as Qwen35 does for its
   // prefill), so the first request does not create them inside its prompt commit and first cycles.
   // NI_PREWARM=0 skips it.
@@ -351,7 +353,7 @@ class DFlash2 {
     const Tensor *in_w = nullptr, *post_w = nullptr, *qn = nullptr, *kn = nullptr;
     const Tensor *ac_base = nullptr, *mc_base = nullptr;
     QLinear ac, q, kv, o, mc, gate, up, down;  // kv: row view of kv_all_
-    Qwen35::PackedCoeffBuffers gate_packed, up_packed, down_packed, q_packed, kv_packed, o_packed;
+    PackedCoeffBuffers gate_packed, up_packed, down_packed, q_packed, kv_packed, o_packed;
   };
 
   void load_config(const std::string& dir);
@@ -386,7 +388,7 @@ class DFlash2 {
                          bool tree = false);
   void dbg(Encoder& e, const std::string& name, const Buffer& src, size_t bytes);
 
-  Qwen35& tg_;
+  DFlashTarget& tg_;
   std::string dir_;
   DFlash2Config cfg_;
   int bits_ = 4;
@@ -449,18 +451,18 @@ class DFlash2 {
   // into their table
   bool v8_ = false;
   Buffer v8t_, v8h_, v8hs_;
-  Qwen35::PackedCoeffBuffers kv_all_packed_, fc_packed_;  // the ring commit's K|V projection (NI_V8_PACKED_COEFF_NF1)
+  PackedCoeffBuffers kv_all_packed_, fc_packed_;  // the ring commit's K|V projection (NI_V8_PACKED_COEFF_NF1)
   // Reduced draft head (NI_KFLASH_HEAD=n rows, 0 = the full vocabulary): the target lm_head rows of the n
   // highest-ranked token ids (a ranked id list from NI_KFLASH_HEAD_IDS, kHeadRows by default; else id order =
   // the tokenizer's BPE merge order, kHeadRowsIdOrder) plus every id >= the first end-of-sequence id
   // (added/special tokens), ascending; the drafter's top-16 then picks among those ids only (the verify always
   // uses the full head, so outputs are unchanged).
   QLinear head_sub_;
-  Qwen35::PackedCoeffBuffers head_packed_;
+  PackedCoeffBuffers head_packed_;
   // The low-rank shortlist head (build_lowrank; NI_KFLASH_LOWRANK): logits ~ (x A) B^T pick each chunk's top 16,
   // the head's rows rescore them (dfl_lr_rescore)
   QLinear lrA_, lrB_;
-  Qwen35::PackedCoeffBuffers lrA_packed_;
+  PackedCoeffBuffers lrA_packed_;
   uint32_t lr_r_ = 0;
   Buffer lr_y_, lr_xh_, lr_xs_, lr_perm_;
   void build_lowrank(uint32_t r);

@@ -48,7 +48,7 @@ static constexpr bool kSelUpdDefault = true;
 static constexpr float kSelUpdLr = 0.003f;
 // The kflash_hist row of the device profile table is the default; the shape fill is the config plus whether this is
 // Clover (its instance type, or the config's model_type before it loads).
-static ModelFacts dfl_lanes_facts(const Qwen35Config& c, bool clover) {
+static ModelFacts dfl_lanes_facts(const DFlashTargetConfig& c, bool clover) {
   ModelFacts f;
   f.moe = c.moe;
   f.hidden = c.hidden;
@@ -60,10 +60,11 @@ static ModelFacts dfl_lanes_facts(const Qwen35Config& c, bool clover) {
   f.clover = clover;
   return f;
 }
-static bool dfl_lanes_default(const Qwen35& t) {
-  return default_on(Knob::kKflashHist, dfl_lanes_facts(t.config(), dynamic_cast<const Clover*>(&t) != nullptr));
+static bool dfl_lanes_default(const DFlashTarget& t) {
+  return t.dflash_lanes_default() &&
+         default_on(Knob::kKflashHist, dfl_lanes_facts(t.dflash_config(), dynamic_cast<const Clover*>(&t) != nullptr));
 }
-bool DFlash2::lanes_default(const std::string& model_dir, const Qwen35Config& c) {
+bool DFlash2::lanes_default(const std::string& model_dir, const DFlashTargetConfig& c) {
   return default_on(Knob::kKflashHist, dfl_lanes_facts(c, Clover::is_model(model_dir)));
 }
 
@@ -95,111 +96,15 @@ static Pipeline dpipe(const std::string& n) {
 // SPEC §1 checks of a drafter's config.json against the target (the kernels hard-code this geometry): the
 // failed checks, empty for a supported drafter. find() applies them too, so the default ("auto") only picks
 // drafters that load.
-static std::vector<std::string> config_problems(const json& c, const Qwen35Config& t) {
-  std::vector<std::string> bad;
-  auto check = [&](bool ok, const char* what) {
-    if (!ok) bad.push_back(what);
-  };
-  const json dc = c.value("dflash_config", json::object());
-  // How a target layer's output becomes the hidden row the draft reads, as it was trained (Splash 1.4.0's
-  // dflash_config.target_hidden_reduction): a hyper-connected target's streams by their mean (stream_mean: Qwen3.8-
-  // Flash-Next, Qwen4Exp::enc_capture4), another's row as it is (none). A config without it takes its target's.
-  {
-    const std::string want = DFlash2::target_reduction(t);
-    if (dc.contains("target_hidden_reduction") &&
-        !(dc["target_hidden_reduction"].is_string() && dc["target_hidden_reduction"].get<std::string>() == want))
-      bad.push_back("target_hidden_reduction " + want + " (the target's)");
-  }
-  if (c.value("architectures", json::array()) == json::array({"DFlashDraftModel"})) {
-    // DFlash (v1): Qwen3 decoder layers over [context features; block], no conv / selector (see DFlash2Config::v1)
-    const int NL = c.value("num_hidden_layers", 0), H = c.value("hidden_size", 0), I = c.value("intermediate_size", 0);
-    const int vocab = c.value("vocab_size", 0), nq = c.value("num_attention_heads", 0),
-              nkv = c.value("num_key_value_heads", 0), hd = c.value("head_dim", nq ? H / nq : 0);
-    const int mask = dc.value("mask_token_id", -1);
-    double theta = 0;
-    std::string rope_type = "default";
-    if (c.contains("rope_parameters")) {
-      theta = c["rope_parameters"].value("rope_theta", 0.0);
-      rope_type = c["rope_parameters"].value("rope_type", "default");
-    } else {
-      theta = c.value("rope_theta", 0.0);
-    }
-    check(c.contains("dflash_config"), "dflash_config");
-    check(!(dc.contains("causal") && dc["causal"] == true) && !(c.contains("is_causal") && c["is_causal"] == true),
-          "non-causal block");
-    bool types = NL > 0 && (!c.contains("layer_types") || c["layer_types"].size() == size_t(NL));
-    if (types && c.contains("layer_types"))
-      for (auto& lt : c["layer_types"]) types = types && (lt == "sliding_attention" || lt == "full_attention");
-    check(types, "layer types sliding / full attention");
-    check(dc.value("block_size", DFlash2::kB) >= DFlash2::kB, "block >= 8");
-    check(theta > 0 && rope_type == "default", "default rope");
-    check(nq == 32 && nkv == 8 && hd == 128, "heads 32/8 x 128");
-    check(c.value("rms_norm_eps", 1e-6f) == 1e-6f, "eps 1e-6");
-    check(c.value("final_logit_softcapping", json()).is_null() && !dc.value("attention_sink_bias", false),
-          "no softcap, no attention sinks");
-    check(H == t.hidden, "draft hidden == target hidden");
-    check(vocab == t.vocab, "vocab == target vocab");
-    bool in_range = dc.contains("target_layer_ids") && dc["target_layer_ids"].is_array() && !dc["target_layer_ids"].empty();
-    if (in_range)
-      for (auto& v : dc["target_layer_ids"]) in_range = in_range && v.is_number_integer() && v >= 0 && v < t.layers;
-    check(in_range, "target_layer_ids in range");
-    check(H % 64 == 0 && I % 64 == 0, "hidden/intermediate multiples of 64");
-    check(mask >= 0 && mask < vocab, "mask id");
-    return bad;
-  }
-  const int NL = c.value("num_hidden_layers", 0), H = c.value("hidden_size", 0), I = c.value("intermediate_size", 0);
-  const int vocab = c.value("vocab_size", 0), nq = c.value("num_attention_heads", 0), nkv = c.value("num_key_value_heads", 0);
-  const int hd = c.value("head_dim", nq ? H / nq : 0), window = c.value("sliding_window", 0);
-  const int mask = dc.value("mask_token_id", -1);
-  double theta = 0;
-  std::string rope_type = "default";
-  if (c.contains("rope_parameters")) {
-    theta = c["rope_parameters"].value("rope_theta", 0.0);
-    rope_type = c["rope_parameters"].value("rope_type", "default");
-  } else {
-    theta = c.value("rope_theta", 0.0);
-  }
-  check(c.value("architectures", json::array()) == json::array({"DFlash2DraftModel"}), "architecture");
-  check(c.contains("dflash_config"), "dflash_config");
-  check(c.contains("is_causal") && c["is_causal"] == false, "is_causal false");
-  bool sliding = NL > 0 && c.contains("layer_types") && c["layer_types"].size() == size_t(NL);
-  if (sliding)
-    for (auto& lt : c["layer_types"]) sliding = sliding && lt == "sliding_attention";
-  // all layers sliding, over a window at least the ring's: a drafter trained past it (jzinno's Ornith draft has
-  // 4096) runs on the 2048-slot ring, as the v1 drafters do, and only its context past 2047 tokens sees fewer
-  // positions than it trained on (valid_lo keeps the attention from reading slots a gap left behind)
-  check(sliding && window >= DFlash2::kWin, "all layers sliding, a window of at least 2048");
-  check(int(dc.value("conv_kernel_size", 0)) == 2, "conv taps 2");
-  check(dc.value("conv_group_size", 0) == 16, "conv group 16");
-  check(dc.value("selector_rank", 0) == DFlash2::kRank && dc.value("selector_top_k", 0) == DFlash2::kTopK,
-        "selector rank 256 / top-k 16");
-  // the block a drafter was trained with: 8 (incoai's), or 16 (the block KFlash drafts with on a one-slot engine)
-  check(dc.value("block_size", 0) == DFlash2::kB || dc.value("block_size", 0) == 16, "block 8 or 16");
-  // any theta: the inverse frequencies come from it at load (inv_freq_; incoai's Flash-Next draft has 1e4, the others 1e7)
-  check(theta > 0 && rope_type == "default", "default rope");
-  check(nq == 32 && nkv == 8 && hd == 128, "heads 32/8 x 128");
-  check(c.value("rms_norm_eps", 1e-6f) == 1e-6f, "eps 1e-6");
-  check(dc.value("input_embedding_scale", 1.0) == 1.0 && dc.value("output_multiplier", 1.0) == 1.0 &&
-            dc.value("final_logit_softcapping", json()).is_null() && c.value("final_logit_softcapping", json()).is_null(),
-        "neutral embedding/output scales, no softcap");
-  check(!c.value("tie_word_embeddings", false), "untied");
-  check(H == t.hidden, "draft hidden == target hidden");
-  check(vocab == t.vocab, "vocab == target vocab");
-  bool in_range = dc.contains("target_layer_ids") && dc["target_layer_ids"].is_array() && !dc["target_layer_ids"].empty();
-  if (in_range)
-    for (auto& v : dc["target_layer_ids"]) in_range = in_range && v.is_number_integer() && v >= 0 && v < t.layers;
-  check(in_range, "target_layer_ids in range");
-  check(H % 64 == 0 && I % 64 == 0, "hidden/intermediate multiples of 64");
-  check(mask >= 0 && mask < vocab, "mask id");
-  return bad;
+static std::vector<std::string> config_problems(const json& c, const DFlashTargetConfig& t) {
+  return dflash_config_problems(c, t, DFlash2::kB, DFlash2::kWin, DFlash2::kRank, DFlash2::kTopK);
 }
 
-std::string DFlash2::target_reduction(const Qwen35Config& t) { return t.hc > 1 ? "stream_mean" : "none"; }
+std::string DFlash2::target_reduction(const DFlashTargetConfig& t) { return dflash_target_reduction(t); }
 
-std::vector<std::string> DFlash2::config_check(const std::string& config_json, const Qwen35Config& target) {
+std::vector<std::string> DFlash2::config_check(const std::string& config_json, const DFlashTargetConfig& target) {
   const json c = json::parse(config_json, nullptr, false);
   if (c.is_discarded() || !c.is_object()) return {"config.json is not a JSON object"};
-  if (!c.contains("dflash_config")) return {"dflash_config"};
   return config_problems(c, target);
 }
 
@@ -207,26 +112,28 @@ void DFlash2::load_config(const std::string& dir) {
   std::ifstream f(dir + "/config.json");
   if (!f) fatal("DFlash2: cannot read %s/config.json", dir.c_str());
   json c = json::parse(f);
-  if (!c.contains("dflash_config")) fatal("DFlash2: %s has no dflash_config", dir.c_str());
-  const std::vector<std::string> bad = config_problems(c, tg_.config());
+  const DFlashTargetConfig tcfg = tg_.dflash_config();
+  const bool muse = dflash_is_muse_assistant(c);
+  if (!muse && !c.contains("dflash_config")) fatal("DFlash2: %s has no dflash_config", dir.c_str());
+  const std::vector<std::string> bad = config_problems(c, tcfg);
   if (!bad.empty()) {
     std::string s;
     for (auto& b : bad) s += " [" + b + "]";
     fatal("DFlash2: unsupported drafter config in %s:%s", dir.c_str(), s.c_str());
   }
-  const json& dc = c["dflash_config"];
-  cfg_.v1 = c.value("architectures", json::array()) == json::array({"DFlashDraftModel"});
+  const json& dc = muse ? c : c["dflash_config"];
+  cfg_.v1 = dflash_is_v1(c);
   cfg_.H = c["hidden_size"];
   cfg_.NL = c["num_hidden_layers"];
   cfg_.I = c["intermediate_size"];
-  cfg_.vocab = c["vocab_size"];
+  cfg_.vocab = c.value("vocab_size", tcfg.vocab);
   cfg_.nq = c["num_attention_heads"];
   cfg_.nkv = c["num_key_value_heads"];
   cfg_.hd = c.value("head_dim", cfg_.H / cfg_.nq);
-  cfg_.eps = c.value("rms_norm_eps", 1e-6f);
+  cfg_.eps = c.value("rms_norm_eps", muse ? 1e-5f : 1e-6f);
   cfg_.mask_id = dc["mask_token_id"];
   for (auto& v : dc["target_layer_ids"]) cfg_.target_layers.push_back(v);
-  cfg_.stream_mean = target_reduction(tg_.config()) == "stream_mean";
+  cfg_.stream_mean = target_reduction(tcfg) == "stream_mean";
   if (cfg_.v1) {  // runs with this pipeline's 8-row block and 2048-position ring (DFlash2Config::v1)
     cfg_.trained_block = dc.value("block_size", 16);
     cfg_.trained_window = c.value("sliding_window", 0);
@@ -245,11 +152,11 @@ void DFlash2::load_config(const std::string& dir) {
 // The target's embedding table is read by dfl_embed_norm (4-bit group 64) or its wfmt.metal form for the other
 // formats; the draft head is the target's LM head (4/8-bit group 64), or an 8-bit copy of its rows for the other
 // formats (bf16, 6-bit, ...: drafting only, the verify uses the target's own head).
-bool DFlash2::supports(const Qwen35& t) {
+bool DFlash2::supports(const DFlashTarget& t) {
   const QLinear& emb = t.embed_table();
   const QLinear& head = t.lm_head();
   return (emb.q4() || format_supported(emb.bits, emb.gs)) && format_supported(head.bits, head.gs) &&
-         head.K == uint32_t(t.config().hidden) && head.K % 64 == 0;
+         head.K == uint32_t(t.dflash_config().hidden) && head.K % 64 == 0;
 }
 
 // One row of a linear in any format as bf16 (CPU; draft-head conversion).
@@ -497,12 +404,13 @@ static bool selupd_tree_runs() {
   return kf_tree_default(DFlash2::kB - 1) && !(vv && *vv && atoi(vv) < DFlash2::kB - 1);
 }
 
-DFlash2::DFlash2(Qwen35& target, const std::string& dir, int bits, bool rows16) : tg_(target), dir_(dir) {
+DFlash2::DFlash2(DFlashTarget& target, const std::string& dir, int bits, bool rows16) : tg_(target), dir_(dir) {
   const double t0 = now_ms(), fp0 = footprint_gb();
   bits_ = bits ? bits : (kenv("BITS") ? atoi(kenv("BITS")) : 4);
   if (bits_ != 4 && bits_ != 8) fatal("DFlash2: bits must be 4 or 8 (got %d)", bits_);
   load_config(dir);
   if (!supports(tg_)) fatal("DFlash2: the target's embedding / LM head format is not supported");
+  const DFlashTargetConfig tcfg = tg_.dflash_config();
   {
     WeightStore w;  // bf16 checkpoint, released after quantization
     w.open_dir(dir);
@@ -515,9 +423,11 @@ DFlash2::DFlash2(Qwen35& target, const std::string& dir, int bits, bool rows16) 
     const int64_t H = cfg_.H, I = cfg_.I, V = cfg_.vocab, G4 = 4 * (cfg_.H / cfg_.conv_gs);
     const int64_t nH = int64_t(cfg_.target_layers.size()) * H;
     const bool v1 = cfg_.v1;
-    fc_ = quantize({&expect("fc.weight", {H, nH})}, "dfl_fc");
+    const char* fc_name = w.find("encoder.fc.weight") ? "encoder.fc.weight" : "fc.weight";
+    const char* hn_name = w.find("encoder.output_norm_enc.weight") ? "encoder.output_norm_enc.weight" : "hidden_norm.weight";
+    fc_ = quantize({&expect(fc_name, {H, nH})}, "dfl_fc");
     if (!v1) sel_w_ = quantize({&expect("candidate_selector.hidden_projection.weight", {kRank, H})}, "dfl_sel");
-    hnorm_ = own(expect("hidden_norm.weight", {H}), "dfl_norm");
+    hnorm_ = own(expect(hn_name, {H}), "dfl_norm");
     norm_ = own(expect("norm.weight", {H}), "dfl_norm");
     if (!v1) {
       // NI_KFLASH_SELUPD=<lr>: the codebooks the GPU rewrites after each tree verify (dfl_sel_update) are tracked
@@ -616,7 +526,7 @@ DFlash2::DFlash2(Qwen35& target, const std::string& dir, int bits, bool rows16) 
   owned_bufs_.push_back(inv_freq_);
   // capture slots: target layer -> slot
   for (CaptureHook* hk : {&hook_pf_, &hook_vf_}) {
-    hk->slot.assign(tg_.config().layers, -1);
+    hk->slot.assign(tcfg.layers, -1);
     for (size_t i = 0; i < cfg_.target_layers.size(); ++i) hk->slot[cfg_.target_layers[i]] = int(i);
     hk->ld = uint32_t(cfg_.target_layers.size() * cfg_.H);
   }
@@ -683,8 +593,8 @@ DFlash2::DFlash2(Qwen35& target, const std::string& dir, int bits, bool rows16) 
   // union, the 35B verify's main cost, shrinks with the rows (35B, 512 tokens: code +7%, prose +20% over
   // verifying all 7; tau 0.4-0.7 swept). Dense targets read every weight once whatever the row count, so
   // there it would only cost acceptance.
-  dyn_tau_ = tg_.config().moe ? 0.5f : 0.0f;
-  if (const char* v = kenv("DYN")) dyn_tau_ = tg_.config().moe ? float(atof(v)) : 0.0f;
+  dyn_tau_ = tcfg.moe ? 0.5f : 0.0f;
+  if (const char* v = kenv("DYN")) dyn_tau_ = tcfg.moe ? float(atof(v)) : 0.0f;
   // T > 0 uses an exact rule (dfl_depth): default tau 0.3 (offline replay, 35B T = 0.6, 4 prompts x 6 seeds: 0.25 /
   // 0.3 / 0.35 within 0.4%); NI_KFLASH_DYN_T overrides. NI_KFLASH_DYN_RULE=2: the earlier T > 0 rule (exclusive
   // product of the walk's q; 35B code_35b 512, T = 0.6: 139.2 tok/s without, 149.4 / 147.8 / 140.3 at 0.3 / 0.5 / 0.7)
@@ -696,7 +606,7 @@ DFlash2::DFlash2(Qwen35& target, const std::string& dir, int bits, bool rows16) 
     if (r != 0 && r != 2) fatal("NI_KFLASH_DYN_RULE=%s: 0 or 2 (rule 1 is biased at T > 0, for tests only)", v);
     dyn_rule_ = uint32_t(r);
   }
-  if (const char* v = kenv("DYN_T")) dyn_tau_t_ = tg_.config().moe ? float(atof(v)) : 0.0f;
+  if (const char* v = kenv("DYN_T")) dyn_tau_t_ = tcfg.moe ? float(atof(v)) : 0.0f;
   if (dyn_tau_ <= 0) dyn_tau_t_ = 0.0f;
   // The downward depth gate (M3, opt-in): NI_KFLASH_GATE=<p>[:<win>] caps each cycle's verify depth at the
   // first proposal position whose rolling marginal acceptance -- the fraction of the last <win> cycles
@@ -742,11 +652,10 @@ DFlash2::DFlash2(Qwen35& target, const std::string& dir, int bits, bool rows16) 
     // 1 .. 8, a cycle's tree as large as its expected tokens per ms make it (the verify routes experts, the shared
     // expert and the GDN step over the live rows alone: the experts of n rows are most of its cost).
     // NI_KFLASH_ROWS=<list of 8, 16, 32> restricts the dense counts (e.g. "8" = M1's single tile, "16" = always 16 rows)
-    const bool moe = tg_.config().moe;
+    const bool moe = tcfg.moe;
     // the row counts: one 8-row tile on the dense targets that cannot run wide verifies, 8 | 16 | 32 where they can and
-    // the knobs (NI_KFLASH, NI_KFLASH_TREE, NI_KFLASH_ROWS) allow them (Qwen35::kf_dense_rows, which plan() reads too,
-    // and which rejects a bad NI_KFLASH_ROWS)
-    uint32_t allowed = moe ? (1u << kB) - 1 : Qwen35::kf_dense_rows(tg_.config());
+    // the knobs (NI_KFLASH, NI_KFLASH_TREE, NI_KFLASH_ROWS) allow them
+    uint32_t allowed = moe ? (1u << kB) - 1 : tg_.dflash_dense_rows();
     // One rule on every target (here and on Nemotron-H): trees, unless a knob keeps the chains -- NI_KFLASH=0,
     // NI_KFLASH_TREE=0, or a genuine F74 depth cap NI_KFLASH_CAP=<n> below the full depth (kf_tree_default()
     // above), which cannot run them.
@@ -900,11 +809,12 @@ void DFlash2::build_lowrank(uint32_t r) {
 }
 
 void DFlash2::load_v8_packed_coeff() {
-  if (!v8_ || bits_ != 4 || !cfg_.v1 || cfg_.H != tg_.config().hidden || cfg_.I != tg_.config().dense_I || cfg_.NL != 6 ||
-      !Qwen35::v8_packed_coeff_on(tg_.config())) return;
+  const DFlashTargetConfig tcfg = tg_.dflash_config();
+  if (!v8_ || bits_ != 4 || !cfg_.v1 || cfg_.H != tcfg.hidden || cfg_.I != tcfg.dense_I || cfg_.NL != 6 ||
+      !tcfg.packed_coeff_ok) return;
   const double start = now_ms();
   size_t bytes = 0, count = 0, compressed = 0, blocks = 0;
-  auto pack = [&](const QLinear& q, Qwen35::PackedCoeffBuffers& out, uint32_t ks = 0) {
+  auto pack = [&](const QLinear& q, PackedCoeffBuffers& out, uint32_t ks = 0) {
     if (!q || !q.q4() || q.exl3 || q.q20 || !q.N || !q.K || q.K % 64) return;
     auto image = pack_affine_packed_coeff(q.w->buf.as<uint32_t>(), q.s->buf.as<uint16_t>(),
                                           q.b->buf.as<uint16_t>(), q.N, q.K / 64);
@@ -995,7 +905,8 @@ void DFlash2::alloc_buffers() {
     // (H 5120) and the 4B's (H 2560: 4-bit 4B, code / prose, 178.2 -> 179.8 / 142.1 -> 144.2 tok/s); the 35B's
     // (H 2048) keeps dfl_qmm8 except for the 32-core M1 Max 4-bit MoE case
     const char* v = kenv("V8");
-    v8_ = B == 8 && (v && *v ? atoi(v) != 0 : default_v8(H, tg_.config().moe, tg_.lm_head().q4()));
+    const DFlashTargetConfig tcfg = tg_.dflash_config();
+    v8_ = tg_.dflash_v8_gemm_ok() && B == 8 && (v && *v ? atoi(v) != 0 : default_v8(H, tcfg.moe, tg_.lm_head().q4()));
   }
   if (v8_) {
     v8t_ = g.alloc(8 * std::max<size_t>({H, 4096, nH}) * 2, "dfl_v8_table");  // (H, the attention output, the fc input)
@@ -1062,7 +973,7 @@ void DFlash2::build_head(int n_req, bool explicit_n) {
     if (!conv) return;
     n_req = int(V);
   }
-  const auto& eos = tg_.config().eos;
+  const auto eos = tg_.dflash_config().eos;
   const uint32_t special0 = eos.empty() ? V : uint32_t(*std::min_element(eos.begin(), eos.end()));
   const size_t n = std::max<size_t>(size_t(n_req), V - std::min(special0, V));
   std::vector<char> in(V, 0);
@@ -1156,7 +1067,8 @@ bool DFlash2::tensor_path_ok() {
   return dfl_tw_supported() && v8_knobs().tw && !(v8_knobs().dfl & (1 | 32 | 128));
 }
 
-int DFlash2::plan_block_rows(const Qwen35Config& target, int slots, const char* block_env, bool tw_ok, bool multi16) {
+int DFlash2::plan_block_rows(const DFlashTargetConfig& target, int slots, const char* block_env, bool tw_ok,
+                             bool multi16) {
   const char* v = block_env ? block_env : kenv("BLOCK");
   if (v && *v && std::string(v) != "auto")  // 8 or 16; anything else fatals when the drafter loads
     return atoi(v) == 16 ? 16 : kB;
@@ -1180,7 +1092,7 @@ int DFlash2::plan_block_rows(const Qwen35Config& target, int slots, const char* 
 
 bool DFlash2::multi_slot16_default() { return default_on(Knob::kKflashBlock16, ModelFacts{}); }
 
-size_t DFlash2::plan_bytes(const std::string& dir, const Qwen35Config& target, size_t head_row_bytes,
+size_t DFlash2::plan_bytes(const std::string& dir, const DFlashTargetConfig& target, size_t head_row_bytes,
                            size_t* per_slot, size_t* at_prefill, int block_rows, bool lanes) {
   namespace fs = std::filesystem;
   json c;
@@ -1191,8 +1103,13 @@ size_t DFlash2::plan_bytes(const std::string& dir, const Qwen35Config& target, s
     }
   }
   const json dc = c.contains("dflash_config") ? c["dflash_config"] : json::object();
-  const size_t H = c.value("hidden_size", 2048), NL = c.value("num_hidden_layers", 5), I = c.value("intermediate_size", 6144),
-               V = c.value("vocab_size", 248320), nT = dc.contains("target_layer_ids") ? dc["target_layer_ids"].size() : 5,
+  const size_t H = c.value("hidden_size", target.hidden > 0 ? target.hidden : 2048),
+               NL = c.value("num_hidden_layers", 5),
+               I = c.value("intermediate_size", target.dense_I > 0 ? target.dense_I : 6144),
+               V = c.value("vocab_size", target.vocab > 0 ? target.vocab : 248320),
+               nT = dc.contains("target_layer_ids") ? dc["target_layer_ids"].size()
+                    : c.contains("target_layer_ids") ? c["target_layer_ids"].size()
+                                                     : 5,
                gs = dc.value("conv_group_size", 16);
   const size_t bits = kenv("BITS") ? size_t(atoi(kenv("BITS"))) : 4;
   auto ends = [](const std::string& a, const char* b) {
@@ -1218,11 +1135,12 @@ size_t DFlash2::plan_bytes(const std::string& dir, const Qwen35Config& target, s
     for (auto& [name, v] : j.items()) {
       if (name == "__metadata__" || !v.contains("shape")) continue;
       const auto& sh = v["shape"];
-      if (sh.size() == 2 && (ends(name, "_proj.weight") || name == "fc.weight" || ends(name, "kernel_projection.weight"))) {
+      if (sh.size() == 2 && (ends(name, "_proj.weight") || name == "fc.weight" || name == "encoder.fc.weight" ||
+                             ends(name, "kernel_projection.weight"))) {
         const size_t N = sh[0], K = sh[1];
         w += N * K * bits / 8 + 2 * N * (K / 64) * 2;
-      } else if (name.find("norm.weight") != std::string::npos || name.find("codebook") != std::string::npos ||
-                 name.find("base_kernel") != std::string::npos) {
+      } else if (name.find("norm.weight") != std::string::npos || name.find("norm_enc.weight") != std::string::npos ||
+                 name.find("codebook") != std::string::npos || name.find("base_kernel") != std::string::npos) {
         w += v["data_offsets"][1].get<size_t>() - v["data_offsets"][0].get<size_t>();
       }
     }
@@ -1243,10 +1161,9 @@ size_t DFlash2::plan_bytes(const std::string& dir, const Qwen35Config& target, s
   // A native 4-bit group-64 head row includes its packed codes, scales and biases.
   const bool head_q4 = head_row_bytes == size_t(target.hidden) / 2 + size_t(target.hidden) / 64 * 4;
   const bool use_v8 = v8 && *v8 ? atoi(v8) != 0 : default_v8(H, target.moe, head_q4);
-  const bool v1 = c.value("architectures", json::array()) == json::array({"DFlashDraftModel"});
+  const bool v1 = dflash_is_v1(c);
   const bool packed_v8 = Bk == 8 && use_v8 && bits == 4 && H == size_t(target.hidden) &&
-                         I == size_t(target.dense_I) && NL == 6 && v1 &&
-                         Qwen35::v8_packed_coeff_on(target);
+                         I == size_t(target.dense_I) && NL == 6 && v1 && target.packed_coeff_ok;
   auto packed_bytes = [](size_t N, size_t K) {
     const size_t blocks = ((N + 15) / 16) * ((K / 64 + 1) / 2);
     // All-raw upper bound, including aligned raw slabs and the separate header array.
@@ -1302,7 +1219,7 @@ size_t DFlash2::plan_bytes(const std::string& dir, const Qwen35Config& target, s
   // only where the knobs allow them (kf_dense_rows reads the same knobs the drafting pass picks its rows from, so a
   // target that opted out reserves nothing here), or this drafter drafting a 16-row block, which Engine asks for on a
   // one-slot engine and which pins the verify to 16 rows (KfBudget::pin_wide).
-  const uint32_t wide = Qwen35::kf_dense_rows(target);
+  const uint32_t wide = target.wide_rows;
   // a block wider than the 8-row tile bounds the verify at its own width: the constructor masks the wider counts away
   // there, so a wide KFlash row set cannot make the verify taller than the lattice the block drafts
   const size_t rows = block_rows > Qwen35::kMaxVerify ? size_t(block_rows)
@@ -1311,8 +1228,7 @@ size_t DFlash2::plan_bytes(const std::string& dir, const Qwen35Config& target, s
   if (rows > size_t(Qwen35::kMaxVerify)) {
     const size_t extra = rows - Qwen35::kMaxVerify;
     b += extra * nH * 2 + extra * V * 4 + 2 * extra * (V / 2048 + 2) * 64 * 4 + (size_t(extra) << 19);
-    size_t lin = 0;
-    for (const bool l : target.is_linear) lin += l ? 1 : 0;
+    const size_t lin = size_t(target.linear_layers);
     const size_t C = 2 * size_t(target.lin_hk) * target.lin_dk + size_t(target.lin_hv) * target.lin_dv;
     const size_t row = C + size_t(target.lin_hv) * (target.lin_dk + target.lin_dv + 1);
     if (per_slot) *per_slot += lin * extra * row * 4;
@@ -1320,12 +1236,12 @@ size_t DFlash2::plan_bytes(const std::string& dir, const Qwen35Config& target, s
   // the online selector update's fp32 masters (see the constructor): off when NI_KFLASH_SELUPD says so or sets no rate
   const char* su = kenv("SELUPD");
   const bool selupd = (su && *su ? atof(su) > 0 : lanes && kSelUpdDefault) && selupd_tree_runs();  // as the constructor
-  const bool v1_drafter = c.value("architectures", json::array()) == json::array({"DFlashDraftModel"});
+  const bool v1_drafter = dflash_is_v1(c);
   if (selupd && !v1_drafter) w += 2 * V * kRank * 4;
   return w + b + pf;
 }
 
-std::string DFlash2::find(const std::string& model_dir, const Qwen35Config& tc) {
+std::string DFlash2::find(const std::string& model_dir, const DFlashTargetConfig& tc) {
   namespace fs = std::filesystem;
   auto lower = [](std::string x) {
     for (auto& c : x) c = char(std::tolower(static_cast<unsigned char>(c)));
@@ -1344,7 +1260,7 @@ std::string DFlash2::find(const std::string& model_dir, const Qwen35Config& tc) 
   std::error_code ec;
   fs::path md = fs::path(model_dir);
   if (md.filename().empty()) md = md.parent_path();
-  for (const char* sub : {"dflash2", "drafter"})
+  for (const char* sub : {"dflash2", "dflash", "assistant", "drafter"})
     if (fits(md / sub)) return (md / sub).string();
   const std::string name = lower(md.filename().string());
   std::vector<fs::path> roots = {md.parent_path(), md.parent_path() / "drafters"};
@@ -1357,8 +1273,9 @@ std::string DFlash2::find(const std::string& model_dir, const Qwen35Config& tc) 
     for (auto& ent : fs::directory_iterator(r, ec)) {
       if (!ent.is_directory(ec)) continue;
       const std::string dn = lower(ent.path().filename().string());
-      // <model>-DFlash2 (DFlash2DraftModel) or <model>-DFlash (DFlashDraftModel, v1); DFlash2 wins a tie
-      for (const std::string suffix : {"-dflash2", "-dflash"}) {
+      // <model>-DFlash2 (DFlash2DraftModel), <model>-DFlash (DFlashDraftModel), or <model>-assistant (Muse Glimmer);
+      // DFlash2 wins a tie
+      for (const std::string suffix : {"-dflash2", "-dflash", "-assistant"}) {
         if (dn.size() <= suffix.size() || dn.compare(dn.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
         const std::string base = dn.substr(0, dn.size() - suffix.size());
         const bool v2 = suffix == "-dflash2";
@@ -1908,7 +1825,7 @@ void DFlash2::enc_commit_from(Encoder& e, DFlashSeq& d, int m, const Buffer& src
   const float fs = fcp || tw_for({{&fc_, y8_, H, 1.0f}}, nH) ? 16.0f : 1.0f;  // (see encode_prefill_commit)
   if (fcp) {
     enc_to_v8(e, xh_, nH, v8t_);
-    tg_.enc_qmm8(e, {{&fc_, y8_, H, false, fc_packed_}}, 8, v8t_, xs_);
+    tg_.encode_dflash_qmm8(e, {{&fc_, y8_, H, false, fc_packed_}}, 8, v8t_, xs_);
   } else {
     enc_qmm8(e, {{&fc_, y8_, H, 16.0f / fs}}, xh_, xs_, nH, nH, int(BT));
   }
@@ -1921,7 +1838,7 @@ void DFlash2::enc_commit_from(Encoder& e, DFlashSeq& d, int m, const Buffer& src
   }
   if (v8_ && kv_all_packed_ && BT == 1) {  // the target's packed verify GEMM (the X8 table permuted to the verify's)
     enc_to_v8(e, xh_, H, v8t_);
-    tg_.enc_qmm8(e, {{&kv_all_, kv8_, uint32_t(cfg_.NL) * 2048, false, kv_all_packed_}}, 8, v8t_, xs_);
+    tg_.encode_dflash_qmm8(e, {{&kv_all_, kv8_, uint32_t(cfg_.NL) * 2048, false, kv_all_packed_}}, 8, v8t_, xs_);
   } else {
     enc_qmm8(e, {{&kv_all_, kv8_, uint32_t(cfg_.NL) * 2048, 1.0f}}, xh_, xs_, H, H, int(BT));
   }
@@ -2047,7 +1964,8 @@ void DFlash2::encode_draft_impl(Encoder& e, Seq& s, DFlashSeq& d, int P, const S
     if (skip & 8192) {
     } else if (pq) {
       enc_to_v8(e, ah, H, v8t_);
-      tg_.enc_qmm8(e, {{&Ly.q, q_, 4096, false, Ly.q_packed}, {&Ly.kv, kv_, 2048, false, Ly.kv_packed}}, 8, v8t_, as);
+      tg_.encode_dflash_qmm8(e, {{&Ly.q, q_, 4096, false, Ly.q_packed}, {&Ly.kv, kv_, 2048, false, Ly.kv_packed}}, 8,
+                             v8t_, as);
     } else {
       enc_qmm8(e, {{&Ly.q, q_, 4096, 1.0f}, {&Ly.kv, kv_, 2048, 1.0f}}, ah, as, H, H, int(BT));
     }
@@ -2099,7 +2017,7 @@ void DFlash2::encode_draft_impl(Encoder& e, Seq& s, DFlashSeq& d, int P, const S
     dbg(e, "o" + sfx, xh_, size_t(8) * 4096 * 2);
     if (pq && !(skip & 8192)) {
       enc_to_v8(e, xh_, 4096, v8t_);
-      tg_.enc_qmm8(e, {{&Ly.o, u_, H, false, Ly.o_packed}}, 8, v8t_, xs_);
+      tg_.encode_dflash_qmm8(e, {{&Ly.o, u_, H, false, Ly.o_packed}}, 8, v8t_, xs_);
     } else {
       proj({{&Ly.o, u_, H, 1.0f}}, 4096);
     }
@@ -2123,7 +2041,7 @@ void DFlash2::encode_draft_impl(Encoder& e, Seq& s, DFlashSeq& d, int P, const S
     if (v8_) {  // the target's verify GEMMs (same math; the sums layout is shared, only the table permutes)
       enc_to_v8(e, mh, H, v8t_);
       if (!(skip & 1024))
-        tg_.enc_gu8(e, Ly.gate, Ly.up, v8t_, ms, v8h_, v8hs_, nullptr, nullptr, 8, Ly.gate_packed, Ly.up_packed);
+        tg_.encode_dflash_gu8(e, Ly.gate, Ly.up, v8t_, ms, v8h_, v8hs_, 8, Ly.gate_packed, Ly.up_packed);
       if (debug_) {
         kp::DflPerm pp{I};
         e.use(dpipe("dfl_v8_to_x8"));
@@ -2132,7 +2050,7 @@ void DFlash2::encode_draft_impl(Encoder& e, Seq& s, DFlashSeq& d, int P, const S
         e.dispatch((I / 64 + 7) / 8, 1, 1, 256);
       }
       dbg(e, "hgu" + sfx, hh_, size_t(8) * I * 2);
-      if (!(skip & 2048)) tg_.enc_qmm8(e, {{&Ly.down, u_, H, false, Ly.down_packed}}, 8, v8h_, v8hs_);
+      if (!(skip & 2048)) tg_.encode_dflash_qmm8(e, {{&Ly.down, u_, H, false, Ly.down_packed}}, 8, v8h_, v8hs_);
     } else {
       if (skip & 1024) {
       } else if (!(dk & 128) && tw_for({{&Ly.gate, gu_g_, I, 1.0f}, {&Ly.up, gu_u_, I, 1.0f}}, H)) {
@@ -2172,24 +2090,24 @@ void DFlash2::encode_draft_impl(Encoder& e, Seq& s, DFlashSeq& d, int P, const S
     // the low-rank shortlist head (build_lowrank): logits ~ (x A) B^T, in the shortlist's strided row order; the
     // chunks' top-16 are rescored exactly below
     enc_to_v8(e, xh_, H, v8t_);
-    tg_.enc_qmm8(e, {{&lrA_, lr_y_, lr_r_, false, lrA_packed_}}, 8, v8t_, xs_);
+    tg_.encode_dflash_qmm8(e, {{&lrA_, lr_y_, lr_r_, false, lrA_packed_}}, 8, v8t_, xs_);
     kp::DflTop pr{lr_r_, 0, 0};
     e.use(dpipe("dfl_x8_from_f32"));
     e.buf(0, lr_y_); e.buf(1, lr_xh_); e.buf(2, lr_xs_);
     e.val(3, pr);
     e.dispatch(8, (lr_r_ / 64 + 7) / 8, 1, 256);
     enc_to_v8(e, lr_xh_, lr_r_, v8t_);
-    tg_.enc_qmm8(e, {{&lrB_, logits_, Vd, false}}, 8, v8t_, lr_xs_);
+    tg_.encode_dflash_qmm8(e, {{&lrB_, logits_, Vd, false}}, 8, v8t_, lr_xs_);
   } else if (v1) {  // no candidate selector
     if (v8_) {
       enc_to_v8(e, xh_, H, v8t_);
-      tg_.enc_qmm8(e, {{&head, logits_, Vd, false, head_packed_}}, 8, v8t_, xs_);
+      tg_.encode_dflash_qmm8(e, {{&head, logits_, Vd, false, head_packed_}}, 8, v8t_, xs_);
     } else {
       enc_qmm8(e, {{&head, logits_, Vd, 1.0f}}, xh_, xs_, H, H, int(BT));
     }
   } else if (v8_ && head.bits == sel_w_.bits) {
     enc_to_v8(e, xh_, H, v8t_);
-    tg_.enc_qmm8(e, {{&head, logits_, Vd, false}, {&sel_w_, sel_, uint32_t(kRank), false}}, 8, v8t_, xs_);
+    tg_.encode_dflash_qmm8(e, {{&head, logits_, Vd, false}, {&sel_w_, sel_, uint32_t(kRank), false}}, 8, v8t_, xs_);
   } else {
     enc_qmm8(e, {{&head, logits_, Vd, 1.0f}, {&sel_w_, sel_, uint32_t(kRank), 1.0f}}, xh_, xs_, H, H, int(BT));
   }
@@ -2272,7 +2190,7 @@ void DFlash2::encode_draft_impl(Encoder& e, Seq& s, DFlashSeq& d, int P, const S
       // NI_KFLASH_DFS (default on for dense targets on kSimd, #393): a full tree's
       // rows in depth-first order (kf_dfs_reorder: about half the Gated DeltaNet replays of jumping rows)
       static const int dfs_env = getenv("NI_KFLASH_DFS") ? atoi(getenv("NI_KFLASH_DFS")) : -1;
-      const uint32_t dfs = (dfs_env < 0 ? !tg_.config().moe && simd_gpu() : dfs_env != 0) ? 1u : 0u;
+      const uint32_t dfs = (dfs_env < 0 ? !tg_.dflash_config().moe && simd_gpu() : dfs_env != 0) ? 1u : 0u;
       const kp::KfBuild bp{16u, Pk, 0u, dfs};
       e.use(dpipe(gpu ? "kf_build_gpu" : "kf_build"));
       e.buf(0, kf_clq_); e.buf(1, kf_tok_); e.buf(2, kf_next_);

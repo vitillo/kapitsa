@@ -266,6 +266,12 @@ target_link_libraries(muse_glimmer_parser_test PRIVATE "-framework CoreFoundatio
 add_test(NAME muse_glimmer_parser_test COMMAND muse_glimmer_parser_test)
 set_tests_properties(muse_glimmer_parser_test PROPERTIES TIMEOUT 30)
 
+# Muse Glimmer DFlash assistant config validation (no model, no GPU).
+add_executable(muse_glimmer_dflash_test tests/muse_glimmer_dflash_test.cpp)
+target_include_directories(muse_glimmer_dflash_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/third_party)
+add_test(NAME muse_glimmer_dflash_test COMMAND muse_glimmer_dflash_test)
+set_tests_properties(muse_glimmer_dflash_test PROPERTIES TIMEOUT 30)
+
 # Kapitsa's server and CLI: `kapitsa serve --model <name|dir> ...`, with the chat page (src/server/chat.html)
 # embedded, the coding-agent launchers (src/server/launch.cpp) and `kapitsa update` (src/server/update_cmd.cpp). The API
 # translations (src/api/) and the updater (src/update/) are in the library.
