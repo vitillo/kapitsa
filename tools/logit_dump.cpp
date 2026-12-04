@@ -50,6 +50,7 @@
 #include "model/flint.h"
 #include "model/inkling2.h"
 #include "model/kflash_budget.h"
+#include "model/muse_glimmer.h"
 #include "model/nemotron_h.h"
 #include "model/qwen35.h"
 #include "model/qwen4_exp.h"
@@ -237,8 +238,8 @@ int main(int argc, char** argv) {
     if (!std::filesystem::exists(dir + "/config.json")) fatal("%s: no config.json", dir.c_str());
     LoopKv kv = LoopKv::last_loop;
     if (!loop_kv.empty() && !parse_loop_kv(loop_kv, &kv)) fatal("--loop-kv: last-loop or per-loop");
-    const char* has = Qwen4Exp::is_model(dir) || Flint::is_model(dir) ? "step,verify"
-                      : Inkling2::is_model(dir)                       ? "step"
+    const char* has = Qwen4Exp::is_model(dir) || Flint::is_model(dir) || MuseGlimmer::is_model(dir) ? "step,verify"
+                      : Inkling2::is_model(dir)                                                     ? "step"
                       : Dory::is_model(dir) ? (kv == LoopKv::per_loop ? "step,verify" : "step")
                                             : "step,verify,batch";
     printf("%s\n", has);
@@ -291,6 +292,7 @@ int main(int argc, char** argv) {
   Dory* dory = nullptr;
   Inkling2* ink2 = nullptr;
   Flint* fl = nullptr;
+  MuseGlimmer* mg = nullptr;
   if (Qwen4Exp::is_model(dir)) {
     // the default memory budget, not the engine's (which sets its slots' state and KV apart): a Q2_0 pack's expert
     // store, and so which routed experts stream, may differ from a served model's (NI_EXPERT_STORE pins it). The
@@ -302,6 +304,10 @@ int main(int argc, char** argv) {
   } else if (Flint::is_model(dir)) {
     auto m = std::make_unique<Flint>(dir, chunk);
     fl = m.get();
+    model = std::move(m);
+  } else if (MuseGlimmer::is_model(dir)) {
+    auto m = std::make_unique<MuseGlimmer>(dir, chunk);
+    mg = m.get();
     model = std::move(m);
   } else if (Dory::is_model(dir)) {
     LoopKv kv = LoopKv::last_loop;
@@ -325,7 +331,7 @@ int main(int argc, char** argv) {
   Model& m = *model;
   const int V = m.vocab();
   auto logits = [&]() -> const float* {
-    return q ? q->logits() : nh ? nh->logits() : fl ? fl->logits() : ink2 ? ink2->logits() : dory->logits();
+    return q ? q->logits() : nh ? nh->logits() : fl ? fl->logits() : mg ? mg->logits() : ink2 ? ink2->logits() : dory->logits();
   };
   auto begin_pass = [&] { return m.grouped_passes() ? g.begin_grouped() : g.begin(); };
   const SamplingParams sp;  // greedy: no pass samples a token the next row reads
@@ -333,23 +339,25 @@ int main(int argc, char** argv) {
   // KFlash, as DFlash2 decides it (NI_KFLASH, NI_KFLASH_TREE; the verify must have a tree path), and the experts'
   // row-independent numerics its tree verifies run with (NI_KFLASH_EXACT_MOE)
   bool tree = false, moe_exact = true;
-  if (q) {
+  if (q || mg) {
     const char* kf = getenv("NI_KFLASH");
     const char* dt = kenv("TREE");
     tree = dt && *dt ? atoi(dt) != 0 : !(kf && *kf) || atoi(kf) != 0;
-    tree = tree && q->block_drafter_ok() && q->verify_tree_ok();
+    tree = tree && (q ? (q->block_drafter_ok() && q->verify_tree_ok()) : mg->verify_tree_ok());
     if (const char* v = kenv("EXACT_MOE")) moe_exact = atoi(v) != 0;
   }
   if (tree_rows > kVerifyRows) {  // a wide tree verify: the verify buffers and every sequence's tape that wide
-    if (!q || fn || !tree || !q->verify_wide_ok())
-      fatal("--verify-rows %d: a wide tree verify (a Qwen target with KFlash's tree verify and verify_wide_ok)", tree_rows);
-    q->set_tree_rows(tree_rows, false);
+    if (q && !fn && tree && q->verify_wide_ok()) q->set_tree_rows(tree_rows, false);
+    else if (mg && tree && mg->verify_wide_ok()) mg->set_tree_rows(tree_rows, false);
+    else
+      fatal("--verify-rows %d: a wide tree verify requires KFlash tree verify and verify_wide_ok", tree_rows);
   }
   if (member_rows <= 0) member_rows = members == 2 ? 4 : members <= 4 ? (nh && members == 4 ? 1 : 2) : 1;
   if (members * member_rows > kVerifyRows) fatal("--batch %d x --batch-rows %d: more than 8 rows", members, member_rows);
   for (const auto& p : paths) {
     if (p == "batch" && dory) fatal("Dory decodes one request at a time: no batch path");
     if (p == "batch" && fl) fatal("Flint decodes one request at a time: no batch path");
+    if (p == "batch" && mg) fatal("MuseGlimmer decodes one request at a time: no batch path");
     if (p == "batch" && fn) fatal("Qwen3.8-Flash-Next decodes one request at a time: no batch path");
     if (p == "batch" && ink2) fatal("Inkling2 decodes one request at a time: no batch path");
     if (p == "verify" && dory && dory->kv_mode() != LoopKv::per_loop)
@@ -539,6 +547,13 @@ int main(int argc, char** argv) {
               nh->encode_verify(*e, s, P, kVerifyRows);
             } else if (fl) {
               fl->encode_verify(*e, s, P, vrows);
+            } else if (mg && tree) {
+              mg->set_verify_tree(&kf_tree);
+              mg->encode_verify(*e, s, P, vrows, sp, uint32_t(P), /*v8=*/true);
+              mg->set_verify_tree(nullptr);
+              mg->encode_kv_tree_compact(*e, s, P, kf_tree);
+            } else if (mg) {
+              mg->encode_verify(*e, s, P, vrows, sp, uint32_t(P), /*v8=*/true);
             } else {
               dory->encode_verify(*e, s, P, kVerifyRows);
             }

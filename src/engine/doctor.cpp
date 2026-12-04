@@ -7,8 +7,10 @@
 #include "engine/engine.h"
 #include "hub/hub.h"
 #include "metal/gpu.h"
+#include "model/dflash_config.h"
 #include "model/dory.h"
 #include "model/expert_store.h"
+#include "model/muse_glimmer.h"
 #include "model/nemotron_h.h"
 #include "model/nh_drafter.h"
 #include "model/qwen35.h"
@@ -34,11 +36,11 @@
 namespace ni {
 namespace {
 
-// z-lab's DFlash (v1) drafters run on the DFlash2 path; the label says which one this is
+// DFlash (v1) / Muse Glimmer assistant drafters run on the DFlash2 path; the label says which one this is
 bool dflash_v1(const std::string& dir) {
   std::ifstream f(dir + "/config.json");
   const nlohmann::json c = nlohmann::json::parse(f, nullptr, false);
-  return c.is_object() && c.value("architectures", nlohmann::json::array()) == nlohmann::json::array({"DFlashDraftModel"});
+  return dflash_is_v1(c);
 }
 
 std::string sysctl_str(const char* name) {
@@ -485,6 +487,7 @@ int run_doctor(int argc, char** argv) {
     LoadPlan lp;
     const bool nemotron = NemotronH::is_model(dir);
     const bool dory = Dory::is_model(dir);
+    const bool mg = MuseGlimmer::is_model(dir);
     int slots = slots_opt;  // as the engine would start it: the ones asked for, else auto_slots
     int default_ctx = 0;    // what kapitsa serve takes here without --context
     try {
@@ -521,9 +524,9 @@ int run_doctor(int argc, char** argv) {
     // Neural Engine split: the Qwen dense FFN's (calibration of this Mac or the chip's default share, as the engine
     // decides); Nemotron-H's Mamba projections and shared expert (nemotron_ane.h: the bytes its plan holds, as
     // conversation_fits counts them); none for Dory
-    const Qwen35::AnePlan ap = dory       ? Qwen35::AnePlan{0, 0, "not used for this architecture", 0}
-                               : nemotron ? Qwen35::AnePlan{0, 0, m.ane ? "Mamba projections and shared expert" : "off", m.ane}
-                                          : Qwen35::ane_plan(dir, m);
+    const Qwen35::AnePlan ap = (dory || mg) ? Qwen35::AnePlan{0, 0, "not used for this architecture", 0}
+                               : nemotron   ? Qwen35::AnePlan{0, 0, m.ane ? "Mamba projections and shared expert" : "off", m.ane}
+                                            : Qwen35::ane_plan(dir, m);
     // Dory: the loops it runs and the KV per token of each mode (the full-attention layers'; the sliding-window
     // layers keep rings of window + 8 positions per conversation)
     std::string dory_note;

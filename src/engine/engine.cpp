@@ -1,6 +1,7 @@
 #include "engine/history_gate.h"
 #include "model/sampler.h"
 #include "engine/engine.h"
+#include "engine/muse_glimmer_template.h"
 #include "engine/slot_policy.h"
 #include "engine/device_profile.h"
 #include "engine/output_parser.h"
@@ -11,6 +12,7 @@
 #include "model/flint_kv.h"
 #include "model/hy4_flash.h"
 #include "model/inkling2.h"
+#include "model/muse_glimmer.h"
 #include "model/kv_grow.h"
 #include "model/qwen4_config.h"
 #include "model/token_suppression.h"
@@ -288,7 +290,8 @@ std::string validate_token_suppression(const std::string& model_dir, const std::
   if (path.empty()) return "";
   try {
     if (Hy4Flash::is_model(model_dir) || Qwen4Exp::is_model(model_dir) || Dory::is_model(model_dir) ||
-        NemotronH::is_model(model_dir) || Flint::is_model(model_dir) || Clover::is_model(model_dir))
+        NemotronH::is_model(model_dir) || Flint::is_model(model_dir) || Clover::is_model(model_dir) ||
+        MuseGlimmer::is_model(model_dir))
       return "token suppression: --suppress-tokens currently supports the Qwen35 and Inkling2 backends only";
     const std::string content = read_token_suppression_file(path);
     int vocab_size = 0;
@@ -418,6 +421,7 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
   if (Hy4Flash::is_model(opts_.model_dir)) {
     auto m = std::make_unique<Hy4Flash>(opts_.model_dir, opts_.prefill_chunk, budget_);
     q35_ = m.get();
+    dfl_tg_ = m.get();
     hy4_ = m.get();
     model_ = std::move(m);
   } else if (Qwen4Exp::is_model(opts_.model_dir)) {
@@ -429,6 +433,7 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
                                         flash_next_model_budget(mp, opts_.slots, opts_.context, budget_), nullptr,
                                         opts_.context, opts_.slots);
     q35_ = m.get();
+    dfl_tg_ = m.get();
     model_ = std::move(m);
   } else if (Dory::is_model(opts_.model_dir)) {
     LoopKv kv = LoopKv::last_loop;
@@ -452,6 +457,7 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
   } else if (Clover::is_model(opts_.model_dir)) {
     auto m = std::make_unique<Clover>(opts_.model_dir, opts_.prefill_chunk);
     q35_ = clover_ = m.get();
+    dfl_tg_ = m.get();
     model_ = std::move(m);
     // its generation_config.json decodes greedily (do_sample false; its temperature 1.0 is then not used)
     auto gc = nlohmann::json::parse(read_file(opts_.model_dir + "/generation_config.json"), nullptr, false);
@@ -463,10 +469,17 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
     ink2_ = m.get();
     model_ = std::move(m);
     publisher_sampling();
+  } else if (MuseGlimmer::is_model(opts_.model_dir)) {
+    auto m = std::make_unique<MuseGlimmer>(opts_.model_dir, opts_.prefill_chunk);
+    mg_ = m.get();
+    dfl_tg_ = m.get();
+    model_ = std::move(m);
+    publisher_sampling();
   } else {
     trimmed_turn_cache_ = true;
     auto m = std::make_unique<Qwen35>(opts_.model_dir, opts_.prefill_chunk);
     q35_ = m.get();
+    dfl_tg_ = m.get();
     model_ = std::move(m);
   }
   tok_.load(opts_.model_dir + "/tokenizer.json");
@@ -484,10 +497,13 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
     src = chat_template_source(opts_.model_dir);
     if (src.empty()) fatal("no chat template in %s", opts_.model_dir.c_str());
     if (flint_) src = flint_template(src);
-    tmpl_ = std::make_unique<minja::chat_template>(src, flint_ ? "<|begin_of_text|>" : "",
-                                                   flint_ ? "<|end_of_text|>" : "<|im_end|>");
-    preserve_thinking_default_ = !flint_ && !nh_ && !dory_ && preserve_thinking_template(src);
-    reasoning_effort_template_ = !flint_ && !nh_ && !dory_ && src.find("reasoning_effort") != std::string::npos;
+    if (mg_) src = muse_glimmer_template(src);
+    tmpl_ = std::make_unique<minja::chat_template>(
+        src, (flint_ || mg_) ? "<|begin_of_text|>" : "",
+        mg_ ? "<|eot|>" : flint_ ? "<|end_of_text|>" : "<|im_end|>");
+    preserve_thinking_default_ = !flint_ && !mg_ && !nh_ && !dory_ && preserve_thinking_template(src);
+    reasoning_effort_template_ =
+        mg_ || (!flint_ && !nh_ && !dory_ && src.find("reasoning_effort") != std::string::npos);
     think_open_ = tok_.find("<think>");
     think_close_ = tok_.find("</think>");
     if (think_open_ < 0 && think_close_ < 0) {  // Hy4-flash: its tags carry the template's HYTK suffix
@@ -540,6 +556,12 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
     }
     const int id = tok_.find(end);
     if (id >= 0 && std::find(stop_ids_.begin(), stop_ids_.end(), id) == stop_ids_.end()) stop_ids_.push_back(id);
+    if (mg_) {
+      for (const char* t : {"<|eot|>", "<|end_of_text|>"}) {
+        const int sid = tok_.find(t);
+        if (sid >= 0 && std::find(stop_ids_.begin(), stop_ids_.end(), sid) == stop_ids_.end()) stop_ids_.push_back(sid);
+      }
+    }
   }
   // Dory: speculative decoding, exact only with per-loop KV (with last-loop KV the rows of a verify pass would see
   // each other's same-loop keys, where decoding them one by one sees final-loop ones): prompt lookup, else drafts by
@@ -555,31 +577,30 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
   spec_ = q35_ && opts_.spec_depth > 0 && q35_->has_mtp();
   if (opts_.spec_depth > Qwen35::kMaxMtpRows - 1) opts_.spec_depth = Qwen35::kMaxMtpRows - 1;
   std::string dflash_unsupported;  // a drafter auto found that this model's format does not fit
-  if (q35_ && q35_->block_drafter_ok() && !lp.dflash_off && lp.dflash_left_out.empty()) {
+  if (dfl_tg_ && dfl_tg_->block_drafter_ok() && !lp.dflash_off && lp.dflash_left_out.empty()) {
     const std::string& dir = lp.dflash;
     if (dir.empty()) {
       logi("DFlash2: no drafter found for %s (looked next to the model and in ~/.cache/nace-infer-models/drafters)",
            opts_.model_dir.c_str());
-    } else if (lp.dflash_auto && !DFlash2::supports(*q35_)) {
+    } else if (lp.dflash_auto && !DFlash2::supports(*dfl_tg_)) {
       logi("DFlash2: %s does not fit this model's embedding / LM head format; not used", dir.c_str());
       dflash_unsupported = dir;
     } else {
       const size_t a0 = Gpu::get().allocated_bytes();
-      // one slot: nothing decodes alongside a request, so a 16-row block's deeper lattice is free to take; with more
-      // slots a 16-row block has no batched cycle at all (Engine::batch_rows) and requests take turns instead, which the
-      // matrix class takes too (the device profile's kflash_block16 row)
-      const int block_rows = DFlash2::plan_block_rows(q35_->config(), opts_.slots, nullptr, DFlash2::tensor_path_ok(),
+      const DFlashTargetConfig dcfg = dfl_tg_->dflash_config();
+      const int block_rows = DFlash2::plan_block_rows(dcfg, opts_.slots, nullptr, DFlash2::tensor_path_ok(),
                                                       DFlash2::multi_slot16_default());
       const bool rows16 = block_rows > DFlash2::kB;
-      dfl_ = std::make_unique<DFlash2>(*q35_, dir, 0, rows16);
+      dfl_ = std::make_unique<DFlash2>(*dfl_tg_, dir, 0, rows16);
       dfl_dir_ = dir;
       DFlash2::prewarm_pipelines();
       spec_ = false;
       // the plan against what loading took (rings and the first prefill's buffers come later)
       size_t per_slot = 0, at_prefill = 0;
-      const size_t planned =
-          DFlash2::plan_bytes(dir, q35_->config(), Qwen35::plan(opts_.model_dir, 1024, rows16).head_row_bytes,
-                              &per_slot, &at_prefill, block_rows, DFlash2::lanes_default(opts_.model_dir, q35_->config()));
+      const size_t head_row = q35_ ? Qwen35::plan(opts_.model_dir, 1024, rows16).head_row_bytes
+                                   : MuseGlimmer::plan(opts_.model_dir, 1024).head_row_bytes;
+      const bool lanes = q35_ && DFlash2::lanes_default(opts_.model_dir, dcfg);
+      const size_t planned = DFlash2::plan_bytes(dir, dcfg, head_row, &per_slot, &at_prefill, block_rows, lanes);
       logi("DFlash2: %.3f GB allocated at load (planned %.3f GB); %.3f GB more for %d slots' rings and %.3f GB at the "
            "first prefill", (Gpu::get().allocated_bytes() - a0) / 1e9, (planned - at_prefill - (size_t(4) << 20)) / 1e9,
            3.0 * per_slot * std::max(1, opts_.slots) / 1e9, std::max(1, opts_.slots), at_prefill / 1e9);
@@ -917,7 +938,8 @@ std::string unsupported_model(const std::string& model_dir) {
     return why ? why : "";
   }
   if (Qwen4Exp::is_model(model_dir) || Dory::is_model(model_dir) || NemotronH::is_model(model_dir) ||
-      Clover::is_model(model_dir) || Hy4Flash::is_model(model_dir) || Inkling2::is_model(model_dir))
+      Clover::is_model(model_dir) || Hy4Flash::is_model(model_dir) || Inkling2::is_model(model_dir) ||
+      MuseGlimmer::is_model(model_dir))
     return "";
   // the Qwen3.5 family by its model_type (Hugging Face's, and what the GGUF import writes); a config that names none,
   // by the hybrid's shape, as the Hub check reads it (src/hub/fetch.cpp, check_supported)
@@ -940,8 +962,8 @@ std::string unsupported_model(const std::string& model_dir) {
     return family();
   const std::string runs = " Kapitsa runs the Qwen3.5 family (Qwen3.5, 3.6 and 3.8: qwen3_5, qwen3_5_moe), "
                            "Qwen3.8-Flash-Next (qwen4_exp), NVIDIA's Nemotron-H (nemotron_h: Nemotron Nano, Nemotron 3.5), "
-                           "Nemotron Labs Dory (dory), Recursive's Flint (flint), DiffuSpace's Clover (clover_moe) and "
-                           "Thinking Machines' Inkling-2 (inkling2_loop).";
+                           "Nemotron Labs Dory (dory), Recursive's Flint (flint), DiffuSpace's Clover (clover_moe), "
+                           "Thinking Machines' Inkling-2 (inkling2_loop) and Muse Glimmer (muse_glimmer).";
   const std::string what = !mt.empty() ? mt : tt;
   if (what.empty()) return model_dir + " is not a model Kapitsa runs: its config.json names no model_type." + runs;
   return model_dir + " is a " + what + " model (its config.json's model_type), an architecture Kapitsa does not run." +
@@ -974,20 +996,21 @@ MemPlan model_plan(const std::string& model_dir, int prefill_chunk) {
     if (const auto it = plans.find(key); it != plans.end()) return it->second;
   }
   if (const std::string why = unsupported_model(model_dir); !why.empty()) throw std::runtime_error(why);
-  const MemPlan p = Inkling2::is_model(model_dir) ? Inkling2::plan(model_dir, prefill_chunk)
-                    : Hy4Flash::is_model(model_dir) ? Hy4Flash::plan(model_dir, prefill_chunk)
-                    : Dory::is_model(model_dir)     ? Dory::plan(model_dir, prefill_chunk)
-                    : Flint::is_model(model_dir)    ? Flint::plan(model_dir, prefill_chunk)
-                    : Qwen4Exp::is_model(model_dir) ? Qwen4Exp::plan(model_dir, prefill_chunk)
-                    : NemotronH::is_model(model_dir) ? NemotronH::plan(model_dir, prefill_chunk)
-                                                     : Qwen35::plan(model_dir, prefill_chunk);
+  const MemPlan p = Inkling2::is_model(model_dir)    ? Inkling2::plan(model_dir, prefill_chunk)
+                    : MuseGlimmer::is_model(model_dir) ? MuseGlimmer::plan(model_dir, prefill_chunk)
+                    : Hy4Flash::is_model(model_dir)    ? Hy4Flash::plan(model_dir, prefill_chunk)
+                    : Dory::is_model(model_dir)        ? Dory::plan(model_dir, prefill_chunk)
+                    : Flint::is_model(model_dir)       ? Flint::plan(model_dir, prefill_chunk)
+                    : Qwen4Exp::is_model(model_dir)    ? Qwen4Exp::plan(model_dir, prefill_chunk)
+                    : NemotronH::is_model(model_dir)   ? NemotronH::plan(model_dir, prefill_chunk)
+                                                       : Qwen35::plan(model_dir, prefill_chunk);
   std::lock_guard<std::mutex> lk(mu);
   plans.emplace(key, p);
   return p;
 }
 static size_t model_ane_bytes(const std::string& model_dir, const MemPlan& p) {
   if (Dory::is_model(model_dir) || Flint::is_model(model_dir) || Hy4Flash::is_model(model_dir) ||
-      Inkling2::is_model(model_dir))
+      Inkling2::is_model(model_dir) || MuseGlimmer::is_model(model_dir))
     return 0;
   return NemotronH::is_model(model_dir) ? p.ane : Qwen35::ane_plan(model_dir, p).bytes;
 }
@@ -1159,6 +1182,25 @@ LoadPlan plan_load(const std::string& model_dir, const std::string& dflash, bool
       struct stat st;
       lp.dflash_unbound = want;
       lp.dflash_unbound_missing = stat(want.c_str(), &st) != 0;
+    }
+  } else if (!lp.dflash_off && MuseGlimmer::is_model(model_dir)) {
+    const MuseGlimmerConfig mc = MuseGlimmer::read_config(model_dir);
+    const DFlashTargetConfig dc = muse_glimmer_dflash_config(mc, MuseGlimmer::kf_dense_rows());
+    lp.dflash = lp.dflash_auto ? DFlash2::find(model_dir, dc) : want;
+    if (!lp.dflash.empty()) {
+      const int block_rows =
+          DFlash2::plan_block_rows(dc, slots, nullptr, DFlash2::tensor_path_ok(), DFlash2::multi_slot16_default());
+      const MemPlan p = MuseGlimmer::plan(model_dir, 1024);
+      size_t per_slot = 0;
+      lp.dflash_bytes = lp.dflash_found_bytes =
+          DFlash2::plan_bytes(lp.dflash, dc, p.head_row_bytes, &per_slot, nullptr, block_rows, false) +
+          3 * per_slot * size_t(slots);
+      if (lp.dflash_auto &&
+          !conversation_fits(model_dir, context, slots, budget > lp.dflash_bytes ? budget - lp.dflash_bytes : 0)) {
+        lp.dflash_left_out = lp.dflash;
+        lp.dflash.clear();
+        lp.dflash_bytes = 0;
+      }
     }
   } else if (!lp.dflash_off) {
     lp.dflash = !lp.dflash_auto ? want
@@ -1677,7 +1719,8 @@ int Engine::batch_rows(int n) const {
     const char* v = getenv("NI_BATCH");
     return v && *v ? atoi(v) : -1;
   }();
-  if (mode == 0 || n < 2 || n > 8 || (!dfl_ && !lili_) || (mode < 0 && !batch_measured_)) return 0;
+  if (mode == 0 || n < 2 || n > 8 || (!dfl_ && !lili_) || (!q35_ && !lili_) || (mode < 0 && !batch_measured_))
+    return 0;
   // a 16-row drafting block has no batched cycle: it drafts a depth-15 lattice with the pair kernel, and the batch loop
   // drafts 7-token chains (encode_draft with tree = false), so the requests take turns instead
   // (a drafter loaded with 16 rows that a long prompt narrowed to 8, set_block, keeps that: its other requests draft 16)
@@ -2604,6 +2647,14 @@ std::string Engine::render(const ChatRequest& r, bool add_generation_prompt) con
       return render_chat(*tmpl_, q, add_generation_prompt, images);
     }
   }
+  if (mg_) {
+    const std::string want = muse_glimmer_reasoning_strength(r.template_kwargs);
+    if (!want.empty()) {
+      ChatRequest q = r;
+      q.template_kwargs["reasoning_strength"] = want;
+      return render_chat(*tmpl_, q, add_generation_prompt, images, false);
+    }
+  }
   return render_chat(*tmpl_, r, add_generation_prompt, images, flint_ != nullptr);
 }
 
@@ -3005,7 +3056,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   // task, an agent's next conversation) then reuses the block however early it diverges.
   int pbound = -1;
   if (prefix_ckpt_ && images.empty()) {
-    size_t off = text.find(ink2_ ? "<|message_user|>" : flint_ ? "<|user|>" : "<|im_start|>user");
+    size_t off = text.find(ink2_ ? "<|message_user|>" : mg_ ? "<|start|>user" : flint_ ? "<|user|>" : "<|im_start|>user");
     if (off == std::string::npos && nh_) off = text.find("<SPECIAL_11>User");
     if (off != std::string::npos && off > 0) {
       const std::vector<int> pt = tok_.encode(text.substr(0, off));
@@ -3036,9 +3087,9 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
     else if (grammar_calls(*r.grammar) && ink2_)
       why = "Inkling-2 writes its tool calls in its own JSON markup, which the tool-call grammar does not hold yet: "
             "send tool_choice \"auto\" and non-strict tools";
-    else if (grammar_calls(*r.grammar) && (flint_ || hy4_))
-      why = std::string(flint_ ? "Flint" : "Hy4-flash") +
-            " writes its tool calls in GLM's markup, which the tool-call grammar does not hold yet: send "
+    else if (grammar_calls(*r.grammar) && (flint_ || hy4_ || mg_))
+      why = std::string(mg_ ? "Muse Glimmer" : flint_ ? "Flint" : "Hy4-flash") +
+            " writes its tool calls in its own markup, which the tool-call grammar does not hold yet: send "
             "tool_choice \"auto\" and non-strict tools";
     else if (think && think_close_ < 0)
       why = "this model writes its reasoning's end as text: structured output needs reasoning off with it";
@@ -3892,10 +3943,12 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
   // returned turns, unless the template writes a newline of its own there: think_ws_; the Nano 9B v2's tags as text;
   // Flint's calls in GLM's markup)
   OutputParser parser(tok_, think_open_, think_close_, tc_open_, tc_close_, think, !call_tools.empty(), call_tools,
-                      ink2_ ? false : think_tools,
+                      (ink2_ || mg_) ? false : think_tools,
                       ((nh_ != nullptr || dory_ != nullptr || flint_ != nullptr) && think_ws_) || ink2_ != nullptr,
                       text_tags_,
-                      ink2_ ? CallFormat::Inkling2 : flint_ ? CallFormat::Glm : hy4_ ? CallFormat::Hy4 : CallFormat::QwenXml);
+                      ink2_ ? CallFormat::Inkling2
+                            : mg_ ? CallFormat::MuseGlimmer
+                                  : flint_ ? CallFormat::Glm : hy4_ ? CallFormat::Hy4 : CallFormat::QwenXml);
   const auto& eos = stop_ids_;
   double t1 = now_ms();
   int gen = 0;
@@ -3945,6 +3998,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
     tc.push(t);
     if (tc_rows > 0 && tc.near(tc_rows)) tc_break = true;
     ChatDelta d = parser.push(t);
+    if (parser.turn_over()) finish = "stop";
     stop_filter.filter(d.content);
     if (!stop_filter.matched().empty()) {
       finish = "stop";
@@ -4511,14 +4565,15 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
         cycle_done(m);
         if (trace_path && dfl_->tree()) {  // the accepted path's verify rows (tree slots), in order
           const size_t V = size_t(model_->vocab());
+          const float* lg = q35_ ? q35_->logits() : mg_->logits();
           std::vector<float> rows(size_t(m) * V);
           for (int j = 0; j < m; ++j)
-            memcpy(rows.data() + size_t(j) * V, q35_->logits() + size_t(s.pend_path.as<int>()[j]) * V, V * 4);
+            memcpy(rows.data() + size_t(j) * V, lg + size_t(s.pend_path.as<int>()[j]) * V, V * 4);
           trace_fn(rows.data(), m, tk + P + 1);
         } else if (trace_path) {
-          trace_fn(q35_->logits(), m, tk + P + 1);
+          trace_fn(q35_ ? q35_->logits() : mg_->logits(), m, tk + P + 1);
         }
-        q35_->commit_rows(s, m);  // rows P .. P+m-1 are fed; tk[P+m] is the new anchor
+        dfl_tg_->commit_rows(s, m);  // rows P .. P+m-1 are fed; tk[P+m] is the new anchor
         P += m;
         d.ctx = P;  // the committed drafting half (if any) puts these rows into the ring
         if (go && park) {
@@ -4556,7 +4611,7 @@ ChatResult Engine::chat(const ChatRequest& r_in, const std::function<bool(const 
       // accepted chain), the rows past d.ctx overwrote the slots of the window's oldest positions, which a
       // later rewind (prefix reuse) would otherwise still treat as valid context.
       if (next_draft && m < a_last + 1) d.valid_lo = std::max(d.valid_lo, P - m + a_last + 1 - DFlash2::kWin);
-      q35_->encode_flush(*e3, s);
+      dfl_tg_->encode_flush(*e3, s);
       e3->commit_and_wait();
       fed_until = P;
       if (dfl_->tree() && dfl_->budget() && req_cycles > 0) {

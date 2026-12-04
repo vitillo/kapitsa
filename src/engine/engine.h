@@ -36,6 +36,7 @@
 namespace ni {
 class Hy4Flash;
 class Inkling2;
+class MuseGlimmer;
 }
 
 namespace ni::splash {
@@ -706,6 +707,8 @@ class Engine {
   Hy4Flash* hy4_ = nullptr;  // model_ when it is Hy4-flash
   Clover* clover_ = nullptr;  // model_ when it is Clover (block diffusion; q35_ too)
   Inkling2* ink2_ = nullptr;  // model_ when it is Inkling-2-Mini (inkling2_loop)
+  MuseGlimmer* mg_ = nullptr;  // model_ when it is Muse Glimmer (muse_glimmer / muse_glimmer_text)
+  DFlashTarget* dfl_tg_ = nullptr;  // model_ when it implements DFlashTarget (q35_ or mg_)
   int flint_ngram_ = 0;      // Flint: prompt-lookup drafts per cycle (0: plain decoding)
   // Flint: self-drafts per cycle at long contexts (Flint::encode_draft; 0: none), their full-attention layers' window,
   // and the shortest prompt that takes them
