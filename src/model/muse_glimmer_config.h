@@ -71,7 +71,7 @@ inline std::string parse_muse_glimmer_config(const nlohmann::json& root, const n
   c.max_pos = tc.value("max_position_embeddings", 131072);
   c.eps = tc.value("rms_norm_eps", 1e-5f);
   c.post_eps = tc.value("post_norm_eps", 1e-8f);
-  c.qk_scale = tc.value("qk_scale_factor", 1.0f / std::sqrt(float(std::max(1, c.hd))));
+  c.qk_scale = tc.value("qk_scale_factor", 1.0f) / std::sqrt(float(std::max(1, c.hd)));
   c.output_mult = tc.value("output_multiplier", 1.0f);
   if (tc.contains("final_logit_softcapping") && tc["final_logit_softcapping"].is_number())
     c.logit_cap = tc["final_logit_softcapping"].get<float>();

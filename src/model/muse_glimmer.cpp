@@ -29,6 +29,7 @@ using json = nlohmann::json;
 
 bool is_vision_tensor(const std::string& name) {
   return name.find("vision_tower") != std::string::npos || name.find("vision_model") != std::string::npos ||
+         name.find("vision_adapter") != std::string::npos || name.find("vision_projection") != std::string::npos ||
          name.find("multi_modal_projector") != std::string::npos;
 }
 
@@ -260,7 +261,9 @@ void MuseGlimmer::load(int prefill_chunk) {
     L.q = load_linear(p + "self_attn.q_proj", cp + "self_attn.q_proj");
     L.k = load_linear(p + "self_attn.k_proj", cp + "self_attn.k_proj");
     L.v = load_linear(p + "self_attn.v_proj", cp + "self_attn.v_proj");
-    L.gate = load_linear(p + "self_attn.output_gate", cp + "self_attn.output_gate");
+    const bool has_gate_proj = ws_.find(p + "self_attn.gate_proj.weight") != nullptr;
+    L.gate = has_gate_proj ? load_linear(p + "self_attn.gate_proj", cp + "self_attn.gate_proj")
+                           : load_linear(p + "self_attn.output_gate", cp + "self_attn.output_gate");
     L.o = load_linear(p + "self_attn.o_proj", cp + "self_attn.o_proj");
     L.mg = load_linear(p + "mlp.gate_proj", cp + "mlp.gate_proj");
     L.mu = load_linear(p + "mlp.up_proj", cp + "mlp.up_proj");

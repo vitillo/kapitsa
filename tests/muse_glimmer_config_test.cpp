@@ -80,7 +80,8 @@ int main() {
     check(c.hidden == 6656 && c.intermediate == 19968 && c.layers == 52 && c.vocab == 202048, "core dimensions");
     check(c.hq == 32 && c.hkv == 2 && c.hd == 128 && c.window == 2048, "attention geometry");
     check(std::fabs(c.eps - 1e-5f) < 1e-9f && std::fabs(c.post_eps - 1e-8f) < 1e-12f, "pre/post norm eps");
-    check(std::fabs(c.qk_scale - 3.87f) < 1e-5f && std::fabs(c.logit_cap - 20.0f) < 1e-5f, "qk_scale + softcap");
+    check(std::fabs(c.qk_scale - 3.87f / std::sqrt(128.0f)) < 1e-5f && std::fabs(c.logit_cap - 20.0f) < 1e-5f,
+          "qk_scale + softcap");
     check(std::fabs(c.output_mult - 0.19611613513818404f) < 1e-6f, "output_multiplier");
     check(c.eos.size() == 2 && c.eos[0] == 200001 && c.eos[1] == 200008, "merged EOS ids from generation_config");
     check(c.default_bits == 16 && c.default_gs == 64, "BF16 default when unquantized");
