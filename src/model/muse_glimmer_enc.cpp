@@ -207,13 +207,14 @@ void MuseGlimmer::enc_mv_gu(Encoder& e, const QLinear& g, const QLinear& u, cons
   e.dispatch((n + 255) / 256, 1, 1, 256);
 }
 
-void MuseGlimmer::enc_layer_decode(Encoder& e, Seq& s, int li, int pos) {
+void MuseGlimmer::enc_layer_decode(Encoder& e, Seq& s, int li, int pos, const Buffer* x_override) {
+  const Buffer& xb = x_override ? *x_override : x_;
   const MuseGlimmerLayer& L = layers_[size_t(li)];
   const bool ring = L.kind == 'S';
   const uint32_t rows = uint32_t(cache_rows(s, li));
   const uint32_t win = ring ? uint32_t(cfg_.window) : 0u;
   const uint32_t k0 = win && uint32_t(pos) + 1 > win ? uint32_t(pos) + 1 - win : 0u;
-  enc_mv(e, {seg(&L.q, q_), seg(&L.k, k_), seg(&L.v, v_), seg(&L.gate, gate_)}, x_, L.in_norm);
+  enc_mv(e, {seg(&L.q, q_), seg(&L.k, k_), seg(&L.v, v_), seg(&L.gate, gate_)}, xb, L.in_norm);
   const uint32_t tk = small_tiles() ? 16u : 32u;
   const uint32_t nkeys = uint32_t(pos) + 1 - k0;
   const uint32_t total_tiles = (nkeys + tk - 1) / tk;
@@ -236,11 +237,11 @@ void MuseGlimmer::enc_layer_decode(Encoder& e, Seq& s, int li, int pos) {
     e.dispatch(uint32_t(cfg_.hkv), 1, 1, 128);
   }
   enc_mv(e, {seg(&L.o, mh_)}, ao_, nullptr);
-  enc_post_norm_add(e, x_, mh_, L.post_attn_norm, 1);
-  enc_mv_gu(e, L.mg, L.mu, x_, L.pre_ffn_norm, mh_);
+  enc_post_norm_add(e, xb, mh_, L.post_attn_norm, 1);
+  enc_mv_gu(e, L.mg, L.mu, xb, L.pre_ffn_norm, mh_);
   enc_mv(e, {seg(&L.md, ao_)}, mh_, nullptr);
-  enc_post_norm_add(e, x_, ao_, L.post_ffn_norm, 1);
-  enc_capture(e, li, x_, pos, 1);
+  enc_post_norm_add(e, xb, ao_, L.post_ffn_norm, 1);
+  enc_capture(e, li, xb, pos, 1);
 }
 
 // ---- verify & KFlash tree verify (R = 2..tree_rows_, MMA + M5 tensor_ops GEMMs) ----
@@ -587,12 +588,43 @@ void MuseGlimmer::enc_layer_prefill(Encoder& e, Seq& s, int li, int pos0, int T,
   if (T >= 256) e.split();
 }
 
-void MuseGlimmer::enc_prefill_rows(Encoder& e, Seq& s, int pos0, int T) {
+void MuseGlimmer::enc_prefill_rows(Encoder& e, Seq& s, int pos0, int T, bool last_row_only, bool need_last) {
   alloc_prefill();
   enc_embed(e, s.tok, pos0, T, px_);
   enc_rms_norm_inplace(e, px_, T, cfg_.eps);
   enc_rows_half(e, px_, layers_[0].in_norm, pxh_, T);
-  for (int l = 0; l < cfg_.layers; ++l) enc_layer_prefill(e, s, l, pos0, T, l + 1 == cfg_.layers);
+  const int last_li = cfg_.layers - 1;
+  const bool cap_last = cap_ && last_li < int(cap_->slot.size()) && cap_->slot[size_t(last_li)] >= 0;
+  const bool slim_last = last_row_only && !cap_last;
+  for (int l = 0; l < cfg_.layers; ++l) {
+    if (slim_last && l == last_li) {
+      // Final layer of prefill when nothing reads rows 0..T-2: compute K/V for surviving cache rows only,
+      // then run the single last row through the decode path if logits will be sampled.
+      const MuseGlimmerLayer& L = layers_[size_t(l)];
+      const bool ring = L.kind == 'S';
+      const uint32_t rows = uint32_t(cache_rows(s, l));
+      const int t0 = ring && T > ring_rows_ ? (T - ring_rows_) : 0;
+      const int nkv = T - t0;
+      const size_t h_row = size_t(cfg_.hidden) * 2;
+      const Buffer xh_kv = t0 > 0 ? pxh_.view(size_t(t0) * h_row, size_t(nkv) * h_row) : pxh_;
+      enc_gemm(e, L.k, xh_kv, pk_, nkv);
+      enc_gemm(e, L.v, xh_kv, pv_, nkv);
+      const kp::MgPrep pp{uint32_t(nkv), uint32_t(pos0 + t0), 0u, uint32_t(cfg_.hkv), rows, ring ? 1u : 0u,
+                          L.rope_theta > 0.0 ? 1u : 0u, 0u, 0u, cfg_.eps};
+      e.use(pipe("mg_prep"));
+      e.buf(0, pq_); e.buf(1, pk_); e.buf(2, pv_); e.buf(3, pq_);
+      e.buf(4, L.rope_theta > 0.0 ? rope_inv_buf(L.rope_theta) : pq_);
+      e.buf(5, s.kc[size_t(l)]); e.buf(6, s.vc[size_t(l)]); e.val(7, pp); e.buf(8, pq_);
+      e.dispatch(uint32_t(2 * cfg_.hkv), uint32_t(nkv), 1, 32u);
+      if (need_last) {
+        const size_t f_row = size_t(cfg_.hidden) * 4;
+        const Buffer last_x = px_.view(size_t(T - 1) * f_row, f_row);
+        enc_layer_decode(e, s, l, pos0 + T - 1, &last_x);
+      }
+      break;
+    }
+    enc_layer_prefill(e, s, l, pos0, T, l + 1 == cfg_.layers);
+  }
 }
 
 // ---- Model & DFlashTarget entry points ----
@@ -644,7 +676,7 @@ void MuseGlimmer::encode_prefill(Encoder& e, Seq& s, int pos0, int T, const Samp
     for (int l = 0; l < cfg_.layers; ++l) enc_layer_verify(e, s, l, pos0, T);
     last = x_.view(size_t(T - 1) * row, row);
   } else {
-    enc_prefill_rows(e, s, pos0, T);
+    enc_prefill_rows(e, s, pos0, T, /*last_row_only=*/true, /*need_last=*/sample);
     last = px_.view(size_t(T - 1) * row, row);
   }
   if (!sample) return;

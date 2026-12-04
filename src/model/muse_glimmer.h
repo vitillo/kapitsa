@@ -123,7 +123,7 @@ class MuseGlimmer : public Model, public DFlashTarget {
   void enc_logit_post(Encoder& e, const Buffer& logits, int R);
   void enc_mv(Encoder& e, const std::vector<V8Seg>& segs, const Buffer& x, const Tensor* norm);
   void enc_mv_gu(Encoder& e, const QLinear& g, const QLinear& u, const Buffer& x, const Tensor* norm, const Buffer& out);
-  void enc_layer_decode(Encoder& e, Seq& s, int li, int pos);
+  void enc_layer_decode(Encoder& e, Seq& s, int li, int pos, const Buffer* x_override = nullptr);
 
   // Verify / tree verify (R = 2..tree_rows_) encoders
   bool enc_x8(Encoder& e, const Buffer& x, int R, int K, const Tensor* norm, bool tw);
@@ -138,7 +138,7 @@ class MuseGlimmer : public Model, public DFlashTarget {
   void enc_gemm(Encoder& e, const QLinear& W, const Buffer& xh, const Buffer& y, int M, bool add = false);
   void enc_gemm_gu(Encoder& e, const QLinear& G, const QLinear& U, const Buffer& xh, const Buffer& h, int M);
   void enc_layer_prefill(Encoder& e, Seq& s, int li, int pos0, int T, bool last_layer);
-  void enc_prefill_rows(Encoder& e, Seq& s, int pos0, int T);
+  void enc_prefill_rows(Encoder& e, Seq& s, int pos0, int T, bool last_row_only = false, bool need_last = true);
 
   // Sampling
   void enc_sample(Encoder& e, const Buffer& lrow, const Buffer& tokens, int out_index, const SamplingParams& sp,
