@@ -454,4 +454,44 @@ struct Hy4MlaAttn {
   uint32_t T, H, pos0, cap, ring, win, nsplit, per, sink_t, sel_one;
 };
 
+// Muse Glimmer (src/kernels/muse_glimmer/mg.metal and src/kernels/tensor/qattn_t_mg.metal)
+struct MgNorm {
+  uint32_t D;
+  float eps;
+};
+struct MgPostNorm {
+  uint32_t D;
+  float eps_post, eps_pre;
+};
+struct MgLogitPost {
+  uint32_t n;
+  float mult, cap, inv_cap;
+};
+struct MgPrep {
+  uint32_t R, pos0, Hq, Hkv;
+  uint32_t rows, ring, rope, chunk, tree;
+  float eps;
+};
+struct MgStore {
+  uint32_t T, t0, pos0, Hkv, rows, ring;
+};
+struct MgAttnD2 {
+  uint32_t pos, Hq, Hkv;
+  uint32_t rows, ring, rope;
+  uint32_t k0, tps, S;
+  float eps, scale;
+  uint32_t split;
+};
+struct MgAttn {
+  uint32_t R, pos0, Hq, Hkv;
+  uint32_t rows, ring, window, k0;
+  uint32_t chunk, nchunks;
+  float scale;
+};
+struct MgAttnPf {
+  uint32_t T, pos0, Hq, Hkv;
+  uint32_t rows, ring, window;
+  float scale;
+};
+
 } // namespace ni::kp
