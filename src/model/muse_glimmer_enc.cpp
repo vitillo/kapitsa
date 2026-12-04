@@ -1,6 +1,7 @@
 // Muse Glimmer decode, prefill, KFlash verify/tree, sampling, and DFlashTarget GEMM encoders.
 #include "model/muse_glimmer.h"
 
+#include "engine/device_profile.h"
 #include "model/kparams.h"
 #include "model/qwen35.h"
 #include "model/sampler.h"
@@ -449,8 +450,14 @@ void MuseGlimmer::enc_gemm(Encoder& e, const QLinear& W, const Buffer& xh, const
     return;
   }
   if (W.q4()) {
-    const char* n = M <= 8 ? "qmr_k64_w12_m8_n64" : M < 64 ? "qmr_k64_w14_m16_n64" : "qmr_k32_w14_m32_n128";
-    const uint32_t bm = M <= 8 ? 8 : M < 64 ? 16 : 32, bn = M < 64 ? 64 : 128, th = M <= 8 ? 64 : 128;
+    const bool leg = current_device().chip == ChipClass::kLegacy;
+    const char* n = M <= 8   ? "qmr_k64_w12_m8_n64"
+                    : M < 64 ? "qmr_k64_w14_m16_n64"
+                    : leg    ? "qmr_k64_w12_m32_n64"
+                             : "qmr_k32_w14_m32_n128";
+    const uint32_t bm = M <= 8 ? 8 : M < 64 ? 16 : 32;
+    const uint32_t bn = (M < 64 || leg) ? 64 : 128;
+    const uint32_t th = (M <= 8 || (M >= 64 && leg)) ? 64 : 128;
     e.use(pipe(n));
     e.buf(0, xh); e.buf(1, W.w->buf); e.buf(2, W.s->buf); e.buf(3, W.b->buf); e.buf(4, y); e.val(5, p);
     e.dispatch((W.N + bn - 1) / bn, (uint32_t(M) + bm - 1) / bm, 1, th);
@@ -491,11 +498,14 @@ void MuseGlimmer::enc_gemm_gu(Encoder& e, const QLinear& G, const QLinear& U, co
       return;
     }
     if (G.q4() || G.q8()) {
+      const bool leg = current_device().chip == ChipClass::kLegacy;
       const uint32_t bm = M <= 8 && G.q4() ? 8 : M < 64 ? 16 : 32;
       const uint32_t bn = M <= 8 && G.q4() ? 32 : 64, th = M <= 8 && G.q4() ? 64 : 128;
       const char* n = G.q8() ? (M < 64 ? "qmr8_gu_k32_w14_m16_n64" : "qmr8_gu_k32_w14_m32_n64")
-                             : (M <= 8 ? "qmr_gu_k64_w12_m8_n32"
-                                       : M < 64 ? "qmr_gu_k64_w14_m16_n64" : "qmr_gu_k32_w14_m32_n64");
+                             : (M <= 8   ? "qmr_gu_k64_w12_m8_n32"
+                                : M < 64 ? "qmr_gu_k64_w14_m16_n64"
+                                : leg    ? "qmr_gu_k64_w14_m32_n64"
+                                         : "qmr_gu_k32_w14_m32_n64");
       e.use(pipe(n));
       e.buf(0, xh); e.buf(1, G.w->buf); e.buf(2, G.s->buf); e.buf(3, G.b->buf); e.buf(4, h); e.val(5, p);
       e.buf(6, U.w->buf); e.buf(7, U.s->buf); e.buf(8, U.b->buf);
