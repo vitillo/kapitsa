@@ -88,7 +88,7 @@ int main(int argc, char** argv) {
     if (int(ids.size()) < 16) fatal("prompt too short (%zu tokens)", ids.size());
     const int n = int(ids.size());
 
-    // Reference: step-by-step decode of every token
+    // Reference: step-by-step teacher-forced decode of every prompt token
     auto s_step = model.new_seq(512, 512);
     for (int i = 0; i < n; ++i) s_step->tokens()[i] = ids[size_t(i)];
     std::vector<std::vector<float>> step_logits(static_cast<size_t>(n), std::vector<float>(static_cast<size_t>(V)));
@@ -97,6 +97,7 @@ int main(int argc, char** argv) {
       model.encode_step(*e, *s_step, i, greedy, uint32_t(i), true);
       e->commit_and_wait();
       memcpy(step_logits[size_t(i)].data(), model.logits(), size_t(V) * 4);
+      if (i + 1 < n) s_step->tokens()[i + 1] = ids[size_t(i + 1)];  // teacher-forced: restore prompt token
     }
 
     // Prefill all n tokens in one pass (exercises prefill GEMMs + attention + mg_post_norm_add_half)

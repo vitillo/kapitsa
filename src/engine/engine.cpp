@@ -787,7 +787,7 @@ Engine::Engine(const EngineOptions& o) : opts_(o) {
   {  // the drafter it decodes with, or why none: one line `kapitsa bench` records, and a warning for one found unused
     DrafterFacts f;
     f.model_dir = opts_.model_dir;
-    f.block_path = (q35_ && q35_->block_drafter_ok()) || nh_;
+    f.block_path = (dfl_tg_ && dfl_tg_->block_drafter_ok()) || nh_;
     f.named = lp.dflash_named;
     f.off = lp.dflash_off;
     f.spec_off = spec_asked == 0;

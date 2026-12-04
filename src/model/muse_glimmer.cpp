@@ -205,7 +205,7 @@ void MuseGlimmer::load(int prefill_chunk) {
   split_merges_ = nh_merge_path().split || env_on("NI_MG_SPLIT");
 
   // Skip vision tower weights when loading a multimodal checkpoint (text-only backend).
-  ws_.open_dir(path_, is_vision_tensor);
+  ws_.open_dir(path_, [](const std::string& name) { return !is_vision_tensor(name); });
 
   // Auto-detect tensor prefix across official BF16 and MLX quantized checkpoints.
   if (ws_.find("model.language_model.layers.0.input_layernorm.weight")) {

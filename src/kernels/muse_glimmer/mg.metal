@@ -110,9 +110,8 @@ struct MgPostNormP {
 
 template <bool WRITE_HALF>
 NI_INLINE void mg_post_norm_add_impl(device float* h, const device float* y, const device bfloat* post_w,
-                                     const device bfloat* next_w, device half* xh, constant MgPostNormP& p, uint r,
-                                     uint tid, uint ntg) {
-  threadgroup float red[32];
+                                     const device bfloat* next_w, device half* xh, constant MgPostNormP& p,
+                                     threadgroup float* red, uint r, uint tid, uint ntg) {
   device float4* hr = (device float4*)(h + size_t(r) * p.D);
   const device float4* yr = (const device float4*)(y + size_t(r) * p.D);
   const uint n4 = p.D / 4;
@@ -147,7 +146,8 @@ NI_INLINE void mg_post_norm_add_impl(device float* h, const device float* y, con
                                  device half* xh [[buffer(4)]], constant MgPostNormP& p [[buffer(5)]],
                                  uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                                  uint ntg [[threads_per_threadgroup]]) {
-  mg_post_norm_add_impl<false>(h, y, post_w, next_w, xh, p, r, tid, ntg);
+  threadgroup float red[32];
+  mg_post_norm_add_impl<false>(h, y, post_w, next_w, xh, p, red, r, tid, ntg);
 }
 
 [[kernel]] void mg_post_norm_add_half(device float* h [[buffer(0)]], const device float* y [[buffer(1)]],
@@ -155,7 +155,8 @@ NI_INLINE void mg_post_norm_add_impl(device float* h, const device float* y, con
                                       const device bfloat* next_w [[buffer(3)]], device half* xh [[buffer(4)]],
                                       constant MgPostNormP& p [[buffer(5)]], uint r [[threadgroup_position_in_grid]],
                                       uint tid [[thread_index_in_threadgroup]], uint ntg [[threads_per_threadgroup]]) {
-  mg_post_norm_add_impl<true>(h, y, post_w, next_w, xh, p, r, tid, ntg);
+  threadgroup float red[32];
+  mg_post_norm_add_impl<true>(h, y, post_w, next_w, xh, p, red, r, tid, ntg);
 }
 
 // ---- logit output_multiplier + final_logit_softcapping in place ----
@@ -372,7 +373,29 @@ NI_INLINE void mg_attn_d2_merge_impl(const device float* part_o, const device fl
   }
 }
 
-template <uint TK, bool FP32_Q, typename QT>
+NI_INLINE void mg_d2_store_q(threadgroup float* qs, uint h, uint lane, float4 v) {
+  ((threadgroup float4*)(qs + h * kMgD))[lane] = v;
+}
+NI_INLINE void mg_d2_store_q(threadgroup half* qs, uint h, uint lane, float4 v) {
+  ((threadgroup half4*)(qs + h * kMgD))[lane] = half4(v);
+}
+NI_INLINE void mg_d2_load_q(const threadgroup float* qs, uint d, thread simdgroup_float8x8& qf0,
+                            thread simdgroup_float8x8& qf1) {
+  simdgroup_load(qf0, qs + d * 8, kMgD);
+  simdgroup_load(qf1, qs + 8 * kMgD + d * 8, kMgD);
+}
+NI_INLINE void mg_d2_load_q(const threadgroup half* qs, uint d, thread simdgroup_float8x8& qf0,
+                            thread simdgroup_float8x8& qf1) {
+  simdgroup_half8x8 qh0, qh1;
+  simdgroup_load(qh0, qs + d * 8, kMgD);
+  simdgroup_load(qh1, qs + 8 * kMgD + d * 8, kMgD);
+  qf0.thread_elements()[0] = float(qh0.thread_elements()[0]);
+  qf0.thread_elements()[1] = float(qh0.thread_elements()[1]);
+  qf1.thread_elements()[0] = float(qh1.thread_elements()[0]);
+  qf1.thread_elements()[1] = float(qh1.thread_elements()[1]);
+}
+
+template <uint TK, typename QT>
 NI_INLINE void mg_attn_d2_impl(const device float* q_in, const device float* k_in, const device float* v_in,
                                const device float* gate, constant float2* cs, device char* kc, device char* vc,
                                device float* out, device float* part_o, device float* part_ml, device atomic_uint* cnt,
@@ -395,11 +418,7 @@ NI_INLINE void mg_attn_d2_impl(const device float* q_in, const device float* k_i
     const uint h = sg * 4 + j;
     float4 v = ((const device float4*)(q_in + (kvh * kMgG + h) * kMgD))[lane];
     v = mg_d2_norm_rope(v, lane, p.eps, p.rope, cs) * (p.scale * l2e);
-    if constexpr (FP32_Q) {
-      ((threadgroup float4*)(qs + h * kMgD))[lane] = v;
-    } else {
-      ((threadgroup half4*)(qs + h * kMgD))[lane] = half4(v);
-    }
+    mg_d2_store_q(qs, h, lane, v);
   }
   // Own position's K/V written to cache (and into the matching tile below) by the split holding p.pos.
   half4 own_kv = half4(0.0h);
@@ -460,18 +479,7 @@ NI_INLINE void mg_attn_d2_impl(const device float* q_in, const device float* k_i
         kf.thread_elements()[0] = float(kh.thread_elements()[0]);
         kf.thread_elements()[1] = float(kh.thread_elements()[1]);
         simdgroup_float8x8 qf0, qf1;
-        if constexpr (FP32_Q) {
-          simdgroup_load(qf0, qs + d * 8, kMgD);
-          simdgroup_load(qf1, qs + 8 * kMgD + d * 8, kMgD);
-        } else {
-          simdgroup_half8x8 qh0, qh1;
-          simdgroup_load(qh0, qs + d * 8, kMgD);
-          simdgroup_load(qh1, qs + 8 * kMgD + d * 8, kMgD);
-          qf0.thread_elements()[0] = float(qh0.thread_elements()[0]);
-          qf0.thread_elements()[1] = float(qh0.thread_elements()[1]);
-          qf1.thread_elements()[0] = float(qh1.thread_elements()[0]);
-          qf1.thread_elements()[1] = float(qh1.thread_elements()[1]);
-        }
+        mg_d2_load_q(qs, d, qf0, qf1);
         simdgroup_multiply_accumulate(s0[d & 1], qf0, kf, s0[d & 1]);
         simdgroup_multiply_accumulate(s1[d & 1], qf1, kf, s1[d & 1]);
       }
@@ -582,7 +590,7 @@ NI_INLINE void mg_attn_d2_impl(const device float* q_in, const device float* k_i
 
 // mg_attn_d2 (TK=32, fp32 qs): 25,092 B static tg mem.
 // mg_attn_d2_t16 (TK=16, half qs): 12,548 B static tg mem (<= 16,384 B for MTL_SHADER_VALIDATION=1).
-#define MG_ATTN_D2(NAME, TK, FP32_Q, QT)                                                                               \
+#define MG_ATTN_D2(NAME, TK, QT)                                                                                       \
   [[kernel, max_total_threads_per_threadgroup(128)]] void NAME(                                                        \
       const device float* q_in [[buffer(0)]], const device float* k_in [[buffer(1)]],                                  \
       const device float* v_in [[buffer(2)]], const device float* gate [[buffer(3)]],                                  \
@@ -595,11 +603,11 @@ NI_INLINE void mg_attn_d2_impl(const device float* q_in, const device float* k_i
     threadgroup QT qs[kMgG * kMgD];                                                                                    \
     threadgroup float xml[(TK / 8) * kMgG * 2];                                                                        \
     threadgroup uint last;                                                                                             \
-    mg_attn_d2_impl<TK, FP32_Q, QT>(q_in, k_in, v_in, gate, cs, kc, vc, out, part_o, part_ml, cnt, p, tg, tid, sg,     \
-                                    lane, kvt, qs, xml, last);                                                         \
+    mg_attn_d2_impl<TK, QT>(q_in, k_in, v_in, gate, cs, kc, vc, out, part_o, part_ml, cnt, p, tg, tid, sg, lane, kvt,  \
+                            qs, xml, last);                                                                            \
   }
-MG_ATTN_D2(mg_attn_d2, 32, true, float)
-MG_ATTN_D2(mg_attn_d2_t16, 16, false, half)
+MG_ATTN_D2(mg_attn_d2, 32, float)
+MG_ATTN_D2(mg_attn_d2_t16, 16, half)
 
 // ---- split-K verify / KFlash tree attention (G = 16, head_dim = 128, no sinks, fused gate in reduce) ----
 struct MgAttnP {
