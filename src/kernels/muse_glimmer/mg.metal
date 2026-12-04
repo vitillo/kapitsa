@@ -194,61 +194,68 @@ struct MgStoreP {
   uint T, t0, pos0, Hkv, rows, ring;
 };
 
-// grid: (Hq + 2 * Hkv, R) x 128 threads
+// Warp-only (1 simdgroup = 32 threads x float4 = 128 dims): zero threadgroup memory, zero barriers.
+// grid: (Hq + 2 * Hkv, R) x 32 threads
 [[kernel]] void mg_prep(const device float* q_in [[buffer(0)]], const device float* k_in [[buffer(1)]],
                         const device float* v_in [[buffer(2)]], device float* q_out [[buffer(3)]],
                         const device float* inv [[buffer(4)]], device char* kc [[buffer(5)]],
                         device char* vc [[buffer(6)]], constant MgPrepP& p [[buffer(7)]],
                         const device int* tree [[buffer(8)]], uint2 tg [[threadgroup_position_in_grid]],
-                        uint d [[thread_index_in_threadgroup]]) {
-  threadgroup float scratch[32];
-  threadgroup float row[kMgD];
+                        uint lane [[thread_index_in_simdgroup]]) {
   const uint h = tg.x, t = tg.y;
   if (h >= p.Hq + p.Hkv) {  // value head
     const uint vh = h - p.Hq - p.Hkv;
-    const float x = v_in[(size_t(t) * p.Hkv + vh) * kMgD + d];
+    const float4 v = ((const device float4*)(v_in + (size_t(t) * p.Hkv + vh) * kMgD))[lane];
     if (p.chunk) {
-      ((device half*)vc)[(size_t(vh) * p.R + t) * kMgD + d] = half(x);
+      ((device half4*)vc)[(size_t(vh) * p.R + t) * (kMgD / 4) + lane] = half4(v);
     } else {
       const uint pos = p.pos0 + t;
       const size_t rowo = (size_t(vh) * p.rows + (p.ring ? pos % p.rows : pos)) * kMgKvRow;
 #ifdef NI_KV_I8
-      const float mx = tg_max(fabs(x), scratch, d, kMgD);
+      const float mx = simd_max(max(max(fabs(v.x), fabs(v.y)), max(fabs(v.z), fabs(v.w))));
       const float sc = mx > 0.0f ? mx / 127.0f : 1.0f;
-      vc[rowo + d] = (char)rint(x / sc);
-      if (d == 0) *(device float*)(vc + rowo + kMgD) = sc;
+      const float4 qv = rint(v / sc);
+      ((device char4*)(vc + rowo))[lane] = char4(char(qv.x), char(qv.y), char(qv.z), char(qv.w));
+      if (lane == 0) *(device float*)(vc + rowo + kMgD) = sc;
 #else
-      *(device half*)(vc + rowo + d * 2) = half(x);
+      ((device half4*)(vc + rowo))[lane] = half4(v);
 #endif
     }
     return;
   }
   const bool is_q = h < p.Hq;
   const uint kh = is_q ? h : (h - p.Hq);
-  float x = is_q ? q_in[(size_t(t) * p.Hq + kh) * kMgD + d] : k_in[(size_t(t) * p.Hkv + kh) * kMgD + d];
-  const float ss = tg_sum(x * x, scratch, d, kMgD);
-  x *= metal::precise::rsqrt(ss / float(kMgD) + p.eps);  // scaleless Q/K RMSNorm
+  float4 v = is_q ? ((const device float4*)(q_in + (size_t(t) * p.Hq + kh) * kMgD))[lane]
+                  : ((const device float4*)(k_in + (size_t(t) * p.Hkv + kh) * kMgD))[lane];
+  const float ss = simd_sum(dot(v, v));
+  v *= metal::precise::rsqrt(ss / float(kMgD) + p.eps);  // scaleless Q/K RMSNorm
   if (p.rope) {
-    row[d] = x;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float ang = float(p.pos0 + (p.tree ? uint(tree[kKfDep + t]) : t)) * inv[d % (kMgD / 2)];
-    const float cs = metal::precise::cos(ang), sn = metal::precise::sin(ang);
-    x = d < kMgD / 2 ? row[d] * cs - row[d + kMgD / 2] * sn : row[d] * cs + row[d - kMgD / 2] * sn;
+    const float4 o = simd_shuffle_xor(v, 16);
+    const float pos = float(p.pos0 + (p.tree ? uint(tree[kKfDep + t]) : t));
+    float4 r;
+    NI_UNROLL for (uint e = 0; e < 4; ++e) {
+      const uint d = lane * 4 + e;
+      const float ang = pos * inv[d % (kMgD / 2)];
+      const float cs = metal::precise::cos(ang), sn = metal::precise::sin(ang);
+      r[e] = d < kMgD / 2 ? v[e] * cs - o[e] * sn : v[e] * cs + o[e] * sn;
+    }
+    v = r;
   }
   if (is_q) {
-    q_out[(size_t(t) * p.Hq + kh) * kMgD + d] = x;
+    ((device float4*)(q_out + (size_t(t) * p.Hq + kh) * kMgD))[lane] = v;
   } else if (p.chunk) {
-    ((device half*)kc)[(size_t(kh) * p.R + t) * kMgD + d] = half(x);
+    ((device half4*)kc)[(size_t(kh) * p.R + t) * (kMgD / 4) + lane] = half4(v);
   } else {
     const uint pos = p.pos0 + t;
     const size_t rowo = (size_t(kh) * p.rows + (p.ring ? pos % p.rows : pos)) * kMgKvRow;
 #ifdef NI_KV_I8
-    const float mx = tg_max(fabs(x), scratch, d, kMgD);
+    const float mx = simd_max(max(max(fabs(v.x), fabs(v.y)), max(fabs(v.z), fabs(v.w))));
     const float sc = mx > 0.0f ? mx / 127.0f : 1.0f;
-    kc[rowo + d] = (char)rint(x / sc);
-    if (d == 0) *(device float*)(kc + rowo + kMgD) = sc;
+    const float4 qv = rint(v / sc);
+    ((device char4*)(kc + rowo))[lane] = char4(char(qv.x), char(qv.y), char(qv.z), char(qv.w));
+    if (lane == 0) *(device float*)(kc + rowo + kMgD) = sc;
 #else
-    *(device half*)(kc + rowo + d * 2) = half(x);
+    ((device half4*)(kc + rowo))[lane] = half4(v);
 #endif
   }
 }
@@ -680,81 +687,119 @@ MG_ATTN_PARTIAL(mg_attn_partial_k16, 16, false)
 MG_ATTN_PARTIAL(mg_attn_partial_tree, 32, true)
 MG_ATTN_PARTIAL(mg_attn_partial_tree_k16, 16, true)
 
-// Multi-row split-K verify attention (R <= 8, non-tree): reads each K/V tile once for all R rows x 16 heads.
-// grid: (nchunks, Hkv) x (32 * G) threads
-template <uint KT>
+// Multi-row split-K verify attention (R <= 8, non-tree): hardware 8x8 simdgroup MMA over R query rows x BK keys.
+// Splits the 16 query heads across 2 threadgroups of 8 simdgroups (256 threads) to avoid register spills on M1.
+// grid: (nchunks, Hkv * 2, 1) x 256 threads
+template <uint BK>
 NI_INLINE void mg_attn_partial_rows_impl(const device float* q, const device char* kc, const device char* vc,
                                          device float* part_o, device float* part_ml, constant MgAttnP& p, uint2 tg,
-                                         uint tid, uint sg, uint lane, uint ntg, threadgroup half4* kt,
-                                         threadgroup half4* vt) {
-  constexpr uint kMR = 8;
-  const uint chunk = tg.x, kvh = tg.y, R = min(p.R, kMR);
-  const uint G = p.Hq / p.Hkv, hq = kvh * G + sg;
-  const uint start = p.k0 + chunk * p.chunk, end = min(start + p.chunk, p.pos0 + R);
-  float4 qv[kMR], acc[kMR];
-  float m[kMR], l[kMR];
-  uint lo[kMR], hi[kMR];
-  NI_UNROLL for (uint r = 0; r < kMR; ++r) {
-    const uint qpos = p.pos0 + r;
-    lo[r] = p.window && qpos + 1 > p.window ? qpos + 1 - p.window : 0u;
-    hi[r] = min(start + p.chunk, qpos + 1);
-    qv[r] = r < R ? ((const device float4*)(q + (size_t(r) * p.Hq + hq) * kMgD))[lane] * p.scale : float4(0.0f);
-    acc[r] = 0.0f;
-    m[r] = -INFINITY;
-    l[r] = 0.0f;
+                                         uint tid, uint sg, uint lane, uint ntg, threadgroup half* kt,
+                                         threadgroup half* vt) {
+  constexpr uint kLD = kMgD + 8;
+  const uint chunk = tg.x, kvh = tg.y >> 1, h_half = tg.y & 1u;
+  const uint G = p.Hq / p.Hkv, hq = kvh * G + h_half * 8u + sg;
+  const uint R = min(p.R, 8u);
+  const float qscale = p.scale * M_LOG2E_F;
+  const uint qq = lane / 4;
+  const uint rr = (qq & 4) + (lane / 2) % 4, cc = (qq & 2) * 2 + (lane % 2) * 2;
+  simdgroup_half8x8 qf[kMgD / 8];
+  {
+    const device float* qr = q + (size_t(min(rr, R - 1)) * p.Hq + hq) * kMgD + cc;
+    NI_UNROLL for (uint d = 0; d < kMgD / 8; ++d) {
+      const float2 v = *(const device float2*)(qr + d * 8) * qscale;
+      qf[d].thread_elements()[0] = half(v.x);
+      qf[d].thread_elements()[1] = half(v.y);
+    }
   }
+  simdgroup_float8x8 o[kMgD / 8];
+  NI_UNROLL for (uint d = 0; d < kMgD / 8; ++d) o[d] = simdgroup_float8x8(0);
+  float m = -1e30f, l = 0.0f;
+  const uint qpos = p.pos0 + rr;
+  const uint lo = p.window && qpos + 1 > p.window ? qpos + 1 - p.window : 0u;
+  const uint start = p.k0 + chunk * p.chunk, end = min(start + p.chunk, p.pos0 + R);
   const device char* kb = kc + size_t(kvh) * p.rows * kMgKvRow;
   const device char* vb = vc + size_t(kvh) * p.rows * kMgKvRow;
-  for (uint t0 = start; t0 < end; t0 += KT) {
-    const uint n = min(KT, end - t0);
-    for (uint i = tid; i < n * kMgD / 4; i += ntg) {
-      const uint key = t0 + i / (kMgD / 4);
-      const size_t rowo = size_t(p.ring ? key % p.rows : key) * kMgKvRow;
-      const uint c4 = i % (kMgD / 4);
-      kt[i] = mg_kv_load4(kb, rowo, c4);
-      vt[i] = mg_kv_load4(vb, rowo, c4);
+  for (uint t0 = start; t0 < end; t0 += BK) {
+    for (uint i = tid; i < BK * kMgD / 8; i += ntg) {
+      const uint rk = i / (kMgD / 8), c = (i % (kMgD / 8)) * 8, key = t0 + rk;
+      uint4 kv4 = uint4(0), vv4 = uint4(0);
+      if (key < end) {
+        const size_t rowo = size_t(p.ring ? key % p.rows : key) * kMgKvRow;
+        kv4 = mg_kv_load8(kb, rowo, c / 8);
+        vv4 = mg_kv_load8(vb, rowo, c / 8);
+      }
+      *(threadgroup uint4*)(kt + rk * kLD + c) = kv4;
+      *(threadgroup uint4*)(vt + rk * kLD + c) = vv4;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    NI_UNROLL for (uint r = 0; r < kMR; ++r) {
-      if (r >= R || t0 >= hi[r]) continue;
-      const uint nr = min(n, hi[r] - t0);
-      float4 a = acc[r];
-      float mm = m[r], ll = l[r];
-      for (uint j = 0; j < nr; ++j) {
-        if (t0 + j < lo[r]) continue;
-        const float s = simd_sum(dot(qv[r], float4(kt[j * kMgD / 4 + lane])));
-        const float mn = max(mm, s);
-        const float corr = mm == -INFINITY ? 0.0f : metal::fast::exp(mm - mn);
-        const float e = metal::fast::exp(s - mn);
-        ll = ll * corr + e;
-        a = a * corr + e * float4(vt[j * kMgD / 4 + lane]);
-        mm = mn;
+    simdgroup_float8x8 sf[BK / 8];
+    NI_UNROLL for (uint j = 0; j < BK / 8; ++j) {
+      sf[j] = simdgroup_float8x8(0);
+      NI_UNROLL for (uint d = 0; d < kMgD / 8; ++d) {
+        simdgroup_half8x8 kf;
+        simdgroup_load(kf, kt + (j * 8) * kLD + d * 8, kLD, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(sf[j], qf[d], kf, sf[j]);
       }
-      acc[r] = a; m[r] = mm; l[r] = ll;
+    }
+    float tmax = -1e30f;
+    NI_UNROLL for (uint j = 0; j < BK / 8; ++j)
+      NI_UNROLL for (uint e = 0; e < 2; ++e) {
+        float v = sf[j].thread_elements()[e];
+        const uint key = t0 + j * 8 + cc + e;
+        if (key > qpos || key < lo || key >= end) v = -1e30f;
+        sf[j].thread_elements()[e] = v;
+        tmax = max(tmax, v);
+      }
+    tmax = max(tmax, simd_shuffle_xor(tmax, 1));
+    tmax = max(tmax, simd_shuffle_xor(tmax, 8));
+    const float mn = max(m, tmax);
+    const float corr = m <= -1e29f ? 0.0f : exp2(m - mn);
+    float psum = 0.0f;
+    simdgroup_half8x8 pf[BK / 8];
+    NI_UNROLL for (uint j = 0; j < BK / 8; ++j)
+      NI_UNROLL for (uint e = 0; e < 2; ++e) {
+        const float v = sf[j].thread_elements()[e];
+        const float pv = v <= -1e29f ? 0.0f : exp2(v - mn);
+        psum += pv;
+        pf[j].thread_elements()[e] = half(pv);
+      }
+    psum += simd_shuffle_xor(psum, 1);
+    psum += simd_shuffle_xor(psum, 8);
+    l = l * corr + psum;
+    m = mn;
+    NI_UNROLL for (uint d = 0; d < kMgD / 8; ++d) {
+      o[d].thread_elements()[0] *= corr;
+      o[d].thread_elements()[1] *= corr;
+      NI_UNROLL for (uint j = 0; j < BK / 8; ++j) {
+        simdgroup_half8x8 vf;
+        simdgroup_load(vf, vt + (j * 8) * kLD + d * 8, kLD);
+        simdgroup_multiply_accumulate(o[d], pf[j], vf, o[d]);
+      }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  NI_UNROLL for (uint r = 0; r < kMR; ++r) {
-    if (r >= R) continue;
-    const size_t base = (size_t(r) * p.Hq + hq) * p.nchunks + chunk;
-    ((device float4*)(part_o + base * kMgD))[lane] = acc[r];
-    if (lane == 0) {
-      part_ml[base * 2 + 0] = m[r];
-      part_ml[base * 2 + 1] = l[r];
+  if (rr < R) {
+    const size_t base = (size_t(rr) * p.Hq + hq) * p.nchunks + chunk;
+    device float* op = part_o + base * kMgD + cc;
+    NI_UNROLL for (uint d = 0; d < kMgD / 8; ++d)
+      *(device float2*)(op + d * 8) = float2(o[d].thread_elements()[0], o[d].thread_elements()[1]);
+    if (cc == 0) {
+      part_ml[base * 2 + 0] = m <= -1e29f ? -INFINITY : m * M_LN2_F;
+      part_ml[base * 2 + 1] = l;
     }
   }
 }
 
-#define MG_ATTN_PARTIAL_ROWS(NAME, KT)                                                                                 \
-  [[kernel]] void NAME(const device float* q [[buffer(0)]], const device char* kc [[buffer(1)]],                       \
-                       const device char* vc [[buffer(2)]], device float* part_o [[buffer(3)]],                        \
-                       device float* part_ml [[buffer(4)]], constant MgAttnP& p [[buffer(5)]],                         \
-                       uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],            \
-                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],            \
-                       uint3 ntg3 [[threads_per_threadgroup]]) {                                                       \
-    threadgroup half4 kt[KT * kMgD / 4];                                                                               \
-    threadgroup half4 vt[KT * kMgD / 4];                                                                               \
-    mg_attn_partial_rows_impl<KT>(q, kc, vc, part_o, part_ml, p, tg.xy, tid, sg, lane, ntg3.x, kt, vt);                \
+#define MG_ATTN_PARTIAL_ROWS(NAME, BK)                                                                                 \
+  [[kernel, max_total_threads_per_threadgroup(256)]] void NAME(                                                        \
+      const device float* q [[buffer(0)]], const device char* kc [[buffer(1)]], const device char* vc [[buffer(2)]],   \
+      device float* part_o [[buffer(3)]], device float* part_ml [[buffer(4)]], constant MgAttnP& p [[buffer(5)]],      \
+      uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                             \
+      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],                             \
+      uint3 ntg3 [[threads_per_threadgroup]]) {                                                                        \
+    threadgroup half kt[BK * (kMgD + 8)];                                                                              \
+    threadgroup half vt[BK * (kMgD + 8)];                                                                              \
+    mg_attn_partial_rows_impl<BK>(q, kc, vc, part_o, part_ml, p, tg.xy, tid, sg, lane, ntg3.x, kt, vt);                \
   }
 MG_ATTN_PARTIAL_ROWS(mg_attn_partial_rows, 32)
 MG_ATTN_PARTIAL_ROWS(mg_attn_partial_rows_k16, 16)
@@ -789,13 +834,13 @@ struct MgAttnPfP {
 };
 constant constexpr uint kMgPfLD = kMgD + 8;
 
-// grid: (ceil(T / 8), Hkv) x (32 * G = 512) threads
+// grid: (ceil(T / 8), Hkv * 2) x 256 threads (8 simdgroups = 8 query heads per TG; avoids 512-thread spill on M1)
 template <uint BK>
 NI_INLINE void mg_attn_prefill_impl(const device float* q, const device char* kc, const device char* vc,
                                     const device half* ck, const device half* cv, const device float* gate,
                                     device half* out, constant MgAttnPfP& p, uint2 tg, uint tid, uint sg, uint lane,
                                     uint ntg, threadgroup half* kt, threadgroup half* vt) {
-  const uint G = p.Hq / p.Hkv, kvh = tg.y, h = kvh * G + sg;
+  const uint G = p.Hq / p.Hkv, kvh = tg.y >> 1, h = kvh * G + (tg.y & 1u) * 8u + sg;
   const uint t0 = tg.x * 8;
   const float qscale = p.scale * M_LOG2E_F;
   const uint qq = lane / 4;
@@ -889,20 +934,20 @@ NI_INLINE void mg_attn_prefill_impl(const device float* q, const device char* kc
   }
   if (my_t < p.T) {
     const float inv = l > 0.0f ? 1.0f / l : 0.0f;
-    const size_t row_off = (size_t(my_t) * p.Hq + h) * kMgD;
+    const size_t row_off = (size_t(my_t) * p.Hq + h) * kMgD + cc;
     const device float* gr = gate + row_off;
     device half* dst = out + row_off;
-    NI_UNROLL for (uint d = 0; d < kMgD / 8; ++d)
-      NI_UNROLL for (uint e = 0; e < 2; ++e) {
-        const uint col = d * 8 + cc + e;
-        dst[col] = half(o[d].thread_elements()[e] * inv * mg_sigmoid(gr[col]));
-      }
+    NI_UNROLL for (uint d = 0; d < kMgD / 8; ++d) {
+      const float2 gv = *(const device float2*)(gr + d * 8);
+      const float2 ov = float2(o[d].thread_elements()[0], o[d].thread_elements()[1]) * inv;
+      *(device half2*)(dst + d * 8) = half2(half(ov.x * mg_sigmoid(gv.x)), half(ov.y * mg_sigmoid(gv.y)));
+    }
   }
 }
 
-// BK=32: 17,408 B static tg mem; _k16 (BK=16): 8,704 B (<= 16,384 B for MTL_SHADER_VALIDATION=1).
+// BK=32: 17,408 B static tg mem; _k16 (BK=16): 8,704 B (<= 16,384 B for MTL_SHADER_VALIDATION=1, 3 TGs/core on M1).
 #define MG_ATTN_PREFILL(NAME, BK)                                                                                      \
-  [[kernel, max_total_threads_per_threadgroup(512)]] void NAME(                                                        \
+  [[kernel, max_total_threads_per_threadgroup(256)]] void NAME(                                                        \
       const device float* q [[buffer(0)]], const device char* kc [[buffer(1)]], const device char* vc [[buffer(2)]],   \
       const device half* ck [[buffer(3)]], const device half* cv [[buffer(4)]],                                        \
       const device float* gate [[buffer(5)]], device half* out [[buffer(6)]], constant MgAttnPfP& p [[buffer(7)]],     \

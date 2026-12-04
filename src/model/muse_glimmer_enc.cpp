@@ -376,7 +376,7 @@ void MuseGlimmer::enc_layer_verify(Encoder& e, Seq& s, int li, int pos, int R) {
   e.buf(4, L.rope_theta > 0.0 ? rope_inv_buf(L.rope_theta) : q_);
   e.buf(5, s.kc[size_t(li)]); e.buf(6, s.vc[size_t(li)]);
   e.val(7, pp); e.buf(8, tree ? *v8_tree_ : q_);
-  e.dispatch(uint32_t(cfg_.hq + 2 * cfg_.hkv), uint32_t(R), 1, uint32_t(cfg_.hd));
+  e.dispatch(uint32_t(cfg_.hq + 2 * cfg_.hkv), uint32_t(R), 1, 32u);
 
   const uint32_t Lk = uint32_t(pos + R) - k0;
   uint32_t chunk = std::max<uint32_t>(64, (Lk + gpu_cores() - 1) / gpu_cores());
@@ -396,10 +396,11 @@ void MuseGlimmer::enc_layer_verify(Encoder& e, Seq& s, int li, int pos, int R) {
     e.buf(3, part_o_); e.buf(4, part_ml_); e.val(5, ap); e.buf(6, *v8_tree_);
     e.dispatch(nch, uint32_t(cfg_.hkv), uint32_t(R), 32 * uint32_t(cfg_.hq / cfg_.hkv));
   } else if (R <= kMaxVerify) {
-    e.use(pipe(small_tiles() ? "mg_attn_partial_rows_k16" : "mg_attn_partial_rows"));
+    const bool k16 = small_tiles() || current_device().chip == ChipClass::kLegacy;
+    e.use(pipe(k16 ? "mg_attn_partial_rows_k16" : "mg_attn_partial_rows"));
     e.buf(0, q_); e.buf(1, s.kc[size_t(li)]); e.buf(2, s.vc[size_t(li)]);
     e.buf(3, part_o_); e.buf(4, part_ml_); e.val(5, ap);
-    e.dispatch(nch, uint32_t(cfg_.hkv), 1, 32 * uint32_t(cfg_.hq / cfg_.hkv));
+    e.dispatch(nch, uint32_t(cfg_.hkv) * 2u, 1, 256);
   } else {
     e.use(pipe(small_tiles() ? "mg_attn_partial_k16" : "mg_attn_partial"));
     e.buf(0, q_); e.buf(1, s.kc[size_t(li)]); e.buf(2, s.vc[size_t(li)]);
@@ -555,7 +556,7 @@ void MuseGlimmer::enc_layer_prefill(Encoder& e, Seq& s, int li, int pos0, int T,
   e.buf(0, pq_); e.buf(1, pk_); e.buf(2, pv_); e.buf(3, pq_);
   e.buf(4, L.rope_theta > 0.0 ? rope_inv_buf(L.rope_theta) : pq_);
   e.buf(5, pck_); e.buf(6, pcv_); e.val(7, pp); e.buf(8, pq_);
-  e.dispatch(uint32_t(cfg_.hq + 2 * cfg_.hkv), uint32_t(T), 1, uint32_t(cfg_.hd));
+  e.dispatch(uint32_t(cfg_.hq + 2 * cfg_.hkv), uint32_t(T), 1, 32u);
   const kp::MgAttnPf ap{uint32_t(T), uint32_t(pos0), uint32_t(cfg_.hq), uint32_t(cfg_.hkv), rows, ring ? 1u : 0u, win,
                         cfg_.qk_scale};
   if (qmt_) {
@@ -565,10 +566,11 @@ void MuseGlimmer::enc_layer_prefill(Encoder& e, Seq& s, int li, int pos0, int T,
     e.buf(3, pck_); e.buf(4, pcv_); e.buf(5, pgate_); e.buf(6, pao_); e.val(7, ap);
     e.dispatch((uint32_t(T) + ns - 1) / ns, uint32_t(cfg_.hkv), 1, 32 * ns);
   } else {
-    e.use(pipe(small_tiles() ? "mg_attn_prefill_k16" : "mg_attn_prefill"));
+    const bool k16 = small_tiles() || current_device().chip == ChipClass::kLegacy;
+    e.use(pipe(k16 ? "mg_attn_prefill_k16" : "mg_attn_prefill"));
     e.buf(0, pq_); e.buf(1, s.kc[size_t(li)]); e.buf(2, s.vc[size_t(li)]);
     e.buf(3, pck_); e.buf(4, pcv_); e.buf(5, pgate_); e.buf(6, pao_); e.val(7, ap);
-    e.dispatch((uint32_t(T) + 7) / 8, uint32_t(cfg_.hkv), 1, 32 * uint32_t(cfg_.hq / cfg_.hkv));
+    e.dispatch((uint32_t(T) + 7) / 8, uint32_t(cfg_.hkv) * 2u, 1, 256);
   }
   const uint32_t t0 = ring && T > ring_rows_ ? uint32_t(T - ring_rows_) : 0u;
   const kp::MgStore sp{uint32_t(T), t0, uint32_t(pos0), uint32_t(cfg_.hkv), rows, ring ? 1u : 0u};
