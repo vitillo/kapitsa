@@ -30,7 +30,8 @@ enum class CallFormat {
   Glm,       // NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>... (GLM-4.5's and 4.7's, Flint's)
   Hy4,       // Glm's markup with Hy4-flash's ":opensource" tags (<arg_key:opensource>...), every call of the turn inside
              // <tool_calls:opensource>...</tool_calls:opensource>, whose two tokens the parser drops
-  Inkling2,  // <|message_model|>[name]<|content_thinking|>/<|content_text|>/<|content_invoke_tool_json|>...<|end_message|>
+  Inkling2,     // <|message_model|>[name]<|content_thinking|>/<|content_text|>/<|content_invoke_tool_json|>...<|end_message|>
+  MuseGlimmer,  // <|start|>assistant to=self|user|<tool><|message|>...<|eom|>/<|eot|> with <atem:function_calls>
 };
 
 class OutputParser {
@@ -58,6 +59,15 @@ class OutputParser {
       ink2_text_ = t.find("<|content_text|>");
       ink2_tool_text_ = t.find("<|content_invoke_tool_text|>");
       ink2_tool_err_ = t.find("<|content_tool_error|>");
+      return;
+    }
+    if (fmt_ == CallFormat::MuseGlimmer) {
+      mg_start_ = t.find("<|start|>");
+      mg_msg_ = t.find("<|message|>");
+      mg_eom_ = t.find("<|eom|>");
+      mg_eot_ = t.find("<|eot|>");
+      mg_hdr_ = true;
+      in_think_ = false;
       return;
     }
     // only Qwen's markup in tokens: a call there starts with <function=, which no other turn starts with
@@ -125,6 +135,13 @@ class OutputParser {
       held_.clear();
       return d;
     }
+    if (fmt_ == CallFormat::MuseGlimmer) {
+      mg_finish_message(d, s);
+      mg_hdr_ = false;
+      mg_hdr_buf_.clear();
+      held_.clear();
+      return d;
+    }
     if (in_tool_) {
       // unterminated tool call: surface as text
       emit(d, (tt_.tc_open.empty() ? "<tool_call" + sfx_ + ">" : tt_.tc_open) + tool_buf_ + s);
@@ -138,11 +155,16 @@ class OutputParser {
 
   bool in_think() const { return in_think_; }
   int promoted() const { return promoted_; }  // tool calls returned from the reasoning (think_tools)
+  bool turn_over() const { return mg_turn_over_; }  // MuseGlimmer: model began a non-assistant message
 
  private:
   void push_plain(ChatDelta& d, int id) {
     if (fmt_ == CallFormat::Inkling2) {
       push_ink2(d, id);
+      return;
+    }
+    if (fmt_ == CallFormat::MuseGlimmer) {
+      push_muse_glimmer(d, id);
       return;
     }
     if ((lead_ == Lead::kHolding || lead_ == Lead::kClosed) && lead_token(d, id)) return;
@@ -652,6 +674,153 @@ class OutputParser {
     return true;
   }
 
+  // Muse Glimmer ATEM channels: after the prompt's "<|start|>assistant", each message has the form
+  // "[assistant] to=<recipient><|message|>body(<|eom|>|<|eot|>)". to=self is reasoning, to=user (or no header) is
+  // content, and any other recipient carries an <atem:function_calls> block (parallel calls are consecutive messages
+  // separated by <|eom|>).
+  static std::string mg_extract_recipient(const std::string& hdr) {
+    const size_t pos = hdr.find("to=");
+    if (pos == std::string::npos) return "user";
+    size_t a = pos + 3, b = a;
+    while (b < hdr.size() && hdr[b] != ' ' && hdr[b] != '\t' && hdr[b] != '\r' && hdr[b] != '\n') ++b;
+    return b > a ? hdr.substr(a, b - a) : std::string("user");
+  }
+
+  static bool mg_could_be_header(const std::string& hdr) {
+    if (hdr.size() > 128) return false;
+    const size_t k = hdr.find_first_not_of(" ");
+    if (k == std::string::npos) return true;
+    const std::string h = hdr.substr(k);
+    static const std::string kAsst = "assistant", kTo = "to=";
+    return h.rfind(kAsst, 0) == 0 || kAsst.rfind(h, 0) == 0 || h.rfind(kTo, 0) == 0 || kTo.rfind(h, 0) == 0;
+  }
+
+  void mg_finish_message(ChatDelta& d, const std::string& tail) {
+    if (mg_turn_over_) return;
+    if (in_tool_) {
+      tool_buf_ += tail;
+      in_tool_ = false;
+      std::vector<ToolCall> calls;
+      if (parse_atem(tool_buf_, calls)) {
+        mg_saw_tool_ = true;
+        for (auto& tc : calls) d.tool_calls.push_back(std::move(tc));
+      } else if (!tool_buf_.empty()) {
+        d.content += tool_buf_;
+      }
+      tool_buf_.clear();
+    } else if (mg_hdr_) {
+      if (!mg_after_start_) d.content += mg_hdr_buf_ + tail;
+    } else {
+      (in_think_ ? d.reasoning : d.content) += tail;
+    }
+    in_think_ = false;
+  }
+
+  void push_muse_glimmer(ChatDelta& d, int id) {
+    if (mg_turn_over_) return;
+    if ((mg_start_ >= 0 && id == mg_start_) || (mg_eom_ >= 0 && id == mg_eom_) || (mg_eot_ >= 0 && id == mg_eot_)) {
+      mg_finish_message(d, dec_.flush());
+      mg_hdr_ = true;
+      mg_after_start_ = (mg_start_ >= 0 && id == mg_start_);
+      mg_hdr_buf_.clear();
+      mg_recipient_ = "user";
+      return;
+    }
+    if (mg_msg_ >= 0 && id == mg_msg_) {
+      mg_hdr_buf_ += dec_.flush();
+      const size_t k = mg_hdr_buf_.find_first_not_of(" \t\r\n");
+      const std::string role = k == std::string::npos ? std::string() : mg_hdr_buf_.substr(k);
+      if ((mg_saw_tool_ || mg_after_start_) && !role.empty() && role.rfind("assistant", 0) != 0 &&
+          role.rfind("to=", 0) != 0) {
+        mg_turn_over_ = true;
+        mg_hdr_ = false;
+        mg_hdr_buf_.clear();
+        in_think_ = false;
+        in_tool_ = false;
+        return;
+      }
+      mg_recipient_ = mg_extract_recipient(mg_hdr_buf_);
+      mg_hdr_ = false;
+      mg_after_start_ = false;
+      mg_hdr_buf_.clear();
+      if (mg_recipient_ == "self") {
+        in_think_ = true;
+        in_tool_ = false;
+      } else if (mg_recipient_ == "user") {
+        in_think_ = false;
+        in_tool_ = false;
+      } else {
+        in_think_ = false;
+        in_tool_ = parse_tools_;
+        tool_buf_.clear();
+      }
+      return;
+    }
+    const std::string s = dec_.push(id);
+    if (s.empty()) return;
+    if (mg_hdr_) {
+      mg_hdr_buf_ += s;
+      if (!mg_after_start_ && !mg_could_be_header(mg_hdr_buf_)) {
+        mg_hdr_ = false;
+        mg_recipient_ = "user";
+        in_think_ = false;
+        in_tool_ = false;
+        d.content += mg_hdr_buf_;
+        mg_hdr_buf_.clear();
+      }
+      return;
+    }
+    if (in_tool_) tool_buf_ += s;
+    else (in_think_ ? d.reasoning : d.content) += s;
+  }
+
+  // Parses one or more <atem:invoke name="FN"><atem:parameter name="K">V</atem:parameter>...</atem:invoke> blocks.
+  // Per the ATEM prompt spec, string parameter whitespace is preserved verbatim (never stripped).
+  bool parse_atem(const std::string& body, std::vector<ToolCall>& calls) const {
+    static const std::string kInvOpen = "<atem:invoke name=\"";
+    static const std::string kInvClose = "</atem:invoke>";
+    static const std::string kParOpen = "<atem:parameter name=\"";
+    static const std::string kParClose = "</atem:parameter>";
+    size_t pos = 0;
+    while (true) {
+      const size_t is = body.find(kInvOpen, pos);
+      if (is == std::string::npos) break;
+      const size_t ns = is + kInvOpen.size();
+      const size_t ne = body.find("\">", ns);
+      if (ne == std::string::npos) return false;
+      const std::string name = body.substr(ns, ne - ns);
+      if (trim_ws(name).empty()) return false;
+      const size_t ie = body.find(kInvClose, ne + 2);
+      if (ie == std::string::npos) return false;
+      ojson args = ojson::object();
+      std::vector<std::pair<std::string, std::string>> raw;
+      size_t p = ne + 2;
+      while (p < ie) {
+        const size_t ps = body.find(kParOpen, p);
+        if (ps == std::string::npos || ps >= ie) break;
+        const size_t ks = ps + kParOpen.size();
+        const size_t ke = body.find("\">", ks);
+        if (ke == std::string::npos || ke >= ie) return false;
+        const std::string key = body.substr(ks, ke - ks);
+        const size_t vs = ke + 2;
+        const size_t ve = body.find(kParClose, vs);
+        if (ve == std::string::npos || ve > ie) return false;
+        const std::string val = body.substr(vs, ve - vs);
+        args[key] = typed(name, key, val);
+        if (!args[key].is_string()) raw.emplace_back(key, trim_ws(val));
+        else raw.erase(std::remove_if(raw.begin(), raw.end(), [&](auto& kv) { return kv.first == key; }), raw.end());
+        p = ve + kParClose.size();
+      }
+      ToolCall tc;
+      tc.name = name;
+      tc.arguments = tool_args::object_text(args, raw);
+      tc.id = random_id("call_");
+      calls.push_back(std::move(tc));
+      pos = ie + kInvClose.size();
+    }
+    return !calls.empty();
+  }
+
   StreamDecoder dec_;
   StreamDecoder hdec_;  // text of held tokens (think_tools)
   TextTags tt_;
@@ -660,6 +829,9 @@ class OutputParser {
   int ink2_model_ = -1, ink2_text_ = -1, ink2_tool_text_ = -1, ink2_tool_err_ = -1;
   bool ink2_hdr_ = false;
   std::string ink2_hdr_buf_;
+  int mg_start_ = -1, mg_msg_ = -1, mg_eom_ = -1, mg_eot_ = -1;
+  bool mg_hdr_ = false, mg_after_start_ = false, mg_saw_tool_ = false, mg_turn_over_ = false;
+  std::string mg_hdr_buf_, mg_recipient_ = "user";
   bool in_think_;
   bool parse_tools_, think_tools_, think_ws_;
   CallFormat fmt_;

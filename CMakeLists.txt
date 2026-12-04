@@ -259,6 +259,13 @@ target_include_directories(splash_plan_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CM
 add_test(NAME splash_plan_test COMMAND splash_plan_test)
 set_tests_properties(splash_plan_test PROPERTIES TIMEOUT 30)
 
+# Muse Glimmer ATEM output parser and chat template helpers (no model, no GPU).
+add_executable(muse_glimmer_parser_test tests/muse_glimmer_parser_test.cpp src/tokenizer/tokenizer.cpp)
+target_include_directories(muse_glimmer_parser_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/third_party)
+target_link_libraries(muse_glimmer_parser_test PRIVATE "-framework CoreFoundation")
+add_test(NAME muse_glimmer_parser_test COMMAND muse_glimmer_parser_test)
+set_tests_properties(muse_glimmer_parser_test PROPERTIES TIMEOUT 30)
+
 # Kapitsa's server and CLI: `kapitsa serve --model <name|dir> ...`, with the chat page (src/server/chat.html)
 # embedded, the coding-agent launchers (src/server/launch.cpp) and `kapitsa update` (src/server/update_cmd.cpp). The API
 # translations (src/api/) and the updater (src/update/) are in the library.
